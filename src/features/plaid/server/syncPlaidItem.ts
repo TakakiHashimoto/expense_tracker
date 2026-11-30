@@ -32,12 +32,21 @@ interface ArgTypes {
 
 type SyncPlaidItemResult =
   | { status: "busy" }
+  | { status: "login_required" }
   | {
       status: "synced";
       addedCount: number;
       modifiedCount: number;
       removedCount: number;
     };
+
+// PlaidがHTTP Errorを返した場合ではなく、itemGet() が正常に応答したものの、Itemがまだ再認証を必要としている場合に使用します。
+class ItemStillRequiresLoginError extends Error {
+  constructor() {
+    super("Plaid Item still requires authentication");
+    this.name = "ItemStillRequiresLoginError";
+  }
+}
 
 async function traceSyncStage<T>(
   stage: PlaidOperation,
@@ -97,6 +106,33 @@ export async function syncPlaidItem({
   };
 
   try {
+    if (lease.loginRequired) {
+      const response = await traceSyncStage("check_item_status", () =>
+        plaidClient.itemGet({ access_token: accessToken }),
+      );
+
+      const item = response?.data?.item;
+
+      // Reject unexpected responses or mismatched Items.
+      if (
+        !item ||
+        typeof item.item_id !== "string" ||
+        item.item_id !== lease.providerItemId
+      ) {
+        throw new Error("Plaid Item recovery response is invalid");
+      }
+
+      // Plaid confirms that authentication is still required.
+      if (item.error?.error_code === "ITEM_LOGIN_REQUIRED") {
+        throw new ItemStillRequiresLoginError();
+      }
+
+      // Only an explicit null confirms a healthy Item.
+      if (item.error !== null) {
+        throw new Error("Plaid Item recovery could not be confirmed");
+      }
+    }
+
     if (refreshAccount && refreshAccountsFirst) {
       await refreshAccounts();
     }
@@ -150,8 +186,13 @@ export async function syncPlaidItem({
       throw new SyncFailureError(syncError, "failed", accountRefreshStatus);
     }
 
+    const recoveryLoginRequired =
+      syncError instanceof ItemStillRequiresLoginError;
     const plaidError = getPlaidError(syncError);
-    const errorCode = plaidError?.error_code ?? "SYNC_FAILED";
+    const errorCode = recoveryLoginRequired
+      ? "ITEM_LOGIN_REQUIRED"
+      : (plaidError?.error_code ?? "SYNC_FAILED");
+
     const requiresUpdate = errorCode === "ITEM_LOGIN_REQUIRED";
 
     let recordingStatus: FailureRecordingStatus = "failed";
@@ -170,6 +211,10 @@ export async function syncPlaidItem({
       recordingStatus = recorded ? "recorded" : "skipped";
     } catch (recordError) {
       logPlaidError("record_sync_failure", recordError);
+    }
+
+    if (recoveryLoginRequired && recordingStatus === "recorded") {
+      return { status: "login_required" as const };
     }
 
     throw new SyncFailureError(

@@ -64,7 +64,9 @@ const item = {
   user_id: "user-uuid",
   plaid_item_id: "provider-item",
   transactions_cursor: null,
+  status: "active",
 };
+
 function database(owned = true, items = [item]) {
   return {
     rpc: vi
@@ -100,11 +102,12 @@ function database(owned = true, items = [item]) {
       const chain = {
         select: vi.fn(() => chain),
         eq: vi.fn(() => chain),
+        neq: vi.fn(() => chain),
         insert: vi.fn(() => chain),
         update: vi.fn(() => chain),
         delete: vi.fn(() => chain),
         single: vi.fn().mockResolvedValue({ data, error: null }),
-        maybeSingle: vi.fn().mockResolvedValue({ data: null, error: null }),
+        maybeSingle: vi.fn().mockResolvedValue({ data, error: null }),
         then: (resolve: (value: unknown) => unknown) =>
           Promise.resolve({ data: owned ? items : [], error: null }).then(
             resolve,
@@ -871,9 +874,13 @@ it.each([
 );
 
 it("preserves transaction commit uncertainty after accounts succeeded", async () => {
-  mocks.syncPlaidItem.mockRejectedValue(new SyncFailureError(
-    new SyncCommitUnconfirmedError(new TypeError("Response lost")), "failed", "succeeded",
-  ));
+  mocks.syncPlaidItem.mockRejectedValue(
+    new SyncFailureError(
+      new SyncCommitUnconfirmedError(new TypeError("Response lost")),
+      "failed",
+      "succeeded",
+    ),
+  );
   const response = await refresh(itemRequest());
   expect(response.status).toBe(500);
   expect(await response.json()).toEqual({
@@ -887,9 +894,13 @@ it("preserves transaction commit uncertainty after accounts succeeded", async ()
 });
 
 it("keeps account commit uncertainty distinct from transaction uncertainty", async () => {
-  mocks.syncPlaidItem.mockRejectedValue(new SyncFailureError(
-    new AccountCommitUnconfirmedError(new TypeError("Response lost")), "failed", "unconfirmed",
-  ));
+  mocks.syncPlaidItem.mockRejectedValue(
+    new SyncFailureError(
+      new AccountCommitUnconfirmedError(new TypeError("Response lost")),
+      "failed",
+      "unconfirmed",
+    ),
+  );
   const response = await refresh(itemRequest());
   expect(response.status).toBe(500);
   expect(await response.json()).toEqual({
@@ -898,4 +909,351 @@ it("keeps account commit uncertainty distinct from transaction uncertainty", asy
     accountRefreshStatus: "unconfirmed",
   });
   expect(mocks.recordSyncFailure).not.toHaveBeenCalled();
+});
+
+it.each([
+  {
+    name: "database lookup failure",
+    data: null,
+    error: { code: "PGRST000" },
+    expectedStatus: 500,
+  },
+  { name: "unknown Item", data: null, error: null, expectedStatus: 200 },
+  {
+    name: "revoked Item",
+    data: { ...item, status: "revoked" },
+    error: null,
+    expectedStatus: 200,
+  },
+])(
+  "webhook handles $name without starting synchronization",
+  async ({ data, error, expectedStatus }) => {
+    const db = database();
+    const originalFrom = db.from.getMockImplementation()!;
+
+    db.from.mockImplementationOnce((table: string) => {
+      const chain = originalFrom(table);
+
+      chain.maybeSingle.mockResolvedValue({ data, error });
+
+      return chain;
+    });
+
+    mocks.createServerRoleClient.mockReturnValue(db);
+
+    const response = await webhook(webhookRequest());
+
+    expect(response.status).toBe(expectedStatus);
+
+    if (expectedStatus === 200) {
+      expect(await response.json()).toEqual({ ok: true, ignored: true });
+    }
+
+    expect(db.from.mock.calls).toEqual([["plaid_items"]]);
+
+    expect(mocks.syncPlaidItem).not.toHaveBeenCalled();
+    expect(mocks.recordItemError).not.toHaveBeenCalled();
+    expect(mocks.recordSyncFailure).not.toHaveBeenCalled();
+  },
+);
+
+it("acknowledges a successful webhook only after synchronization", async () => {
+  const response = await webhook(webhookRequest());
+
+  expect(response.status).toBe(200);
+
+  expect(await response.json()).toEqual({
+    ok: true,
+    added: 2,
+    modified: 1,
+    removed: 0,
+  });
+
+  expect(mocks.syncPlaidItem).toHaveBeenCalledExactlyOnceWith(
+    expect.objectContaining({
+      userId: item.user_id,
+      plaidItemUuid: item.id,
+      refreshAccount: true,
+    }),
+  );
+});
+
+it.each([true, false])(
+  "revocation atomically invalidates the lease; affected row: %s",
+  async (affected) => {
+    const db = database();
+    const originalFrom = db.from.getMockImplementation()!;
+
+    // First database call: Item lookup.
+    db.from.mockImplementationOnce((table: string) => originalFrom(table));
+
+    // Second database call: conditional UPDATE.
+    db.from.mockImplementationOnce((table: string) => {
+      const chain = originalFrom(table);
+
+      chain.maybeSingle.mockResolvedValue({
+        data: affected ? { id: item.id } : null,
+        error: null,
+      });
+
+      return chain;
+    });
+
+    mocks.createServerRoleClient.mockReturnValue(db);
+
+    const response = await webhook(
+      request({
+        item_id: item.plaid_item_id,
+        webhook_type: "ITEM",
+        webhook_code: "USER_PERMISSION_REVOKED",
+      }),
+    );
+
+    expect(response.status).toBe(200);
+
+    const update = db.from.mock.results[1].value;
+
+    expect(update.update).toHaveBeenCalledExactlyOnceWith({
+      status: "revoked",
+      updated_at: expect.any(String),
+      sync_lock_token: null,
+      sync_lock_expires_at: null,
+    });
+
+    expect(update.eq.mock.calls).toEqual([
+      ["id", item.id],
+      ["user_id", item.user_id],
+    ]);
+
+    expect(update.neq).toHaveBeenCalledExactlyOnceWith("status", "revoked");
+
+    expect(update.select).toHaveBeenCalledWith("id");
+
+    expect(await response.json()).toEqual(
+      affected
+        ? { ok: true, message: "This item has become revoked" }
+        : { ok: true, ignored: true },
+    );
+
+    expect(mocks.syncPlaidItem).not.toHaveBeenCalled();
+  },
+);
+
+it.each([true, false])(
+  "login repair performs a guarded state transition; affected row: %s",
+  async (affected) => {
+    const db = database();
+    const originalFrom = db.from.getMockImplementation()!;
+
+    db.from.mockImplementationOnce((table: string) => {
+      const chain = originalFrom(table);
+
+      chain.maybeSingle.mockResolvedValue({
+        data: { ...item, status: "error" },
+        error: null,
+      });
+
+      return chain;
+    });
+
+    db.from.mockImplementationOnce((table: string) => {
+      const chain = originalFrom(table);
+
+      chain.maybeSingle.mockResolvedValue({
+        data: affected ? { id: item.id } : null,
+        error: null,
+      });
+
+      return chain;
+    });
+
+    mocks.createServerRoleClient.mockReturnValue(db);
+
+    const response = await webhook(
+      request({
+        item_id: item.plaid_item_id,
+        webhook_type: "ITEM",
+        webhook_code: "LOGIN_REPAIRED",
+      }),
+    );
+
+    expect(response.status).toBe(200);
+
+    const update = db.from.mock.results[1].value;
+
+    expect(update.update).toHaveBeenCalledExactlyOnceWith({
+      status: "active",
+      last_sync_error: null,
+      updated_at: expect.any(String),
+      sync_lock_token: null,
+      sync_lock_expires_at: null,
+    });
+
+    expect(update.eq.mock.calls).toEqual([
+      ["id", item.id],
+      ["user_id", item.user_id],
+      ["status", "error"],
+      ["last_sync_error", "ITEM_LOGIN_REQUIRED"],
+    ]);
+
+    expect(update.select).toHaveBeenCalledWith("id");
+
+    expect(await response.json()).toEqual(
+      affected ? { ok: true } : { ok: true, ignored: true },
+    );
+
+    expect(mocks.syncPlaidItem).not.toHaveBeenCalled();
+  },
+);
+
+// Recovery responses are separate from successful financial synchronization.
+it.each([
+  { name: "sync-transactions", run: () => sync(itemRequest()), status: 409, extra: {} },
+  { name: "refresh-accounts", run: () => refresh(itemRequest()), status: 409,
+    extra: { accountRefreshSucceeded: false, accountRefreshStatus: "not_completed" } },
+  { name: "webhook", run: () => webhook(webhookRequest()), status: 200, extra: { ok: true } },
+])("R01/R02/R04 $name preserves the login-required response", async ({ run, status, extra }) => {
+  mocks.syncPlaidItem.mockResolvedValue({ status: "login_required", rawProviderData: sentinels });
+  const response = await run();
+  expect(response.status).toBe(status);
+  const body = await response.json();
+  expect(body).toEqual({
+    ...extra, error: "ITEM_LOGIN_REQUIRED", message: "Your bank connection needs to be updated.", plaidItemId: item.id,
+  });
+  expect(mocks.syncPlaidItem).toHaveBeenCalledOnce();
+  expect(mocks.recordSyncFailure).not.toHaveBeenCalled();
+  expect(mocks.recordItemError).not.toHaveBeenCalled();
+  for (const secret of sentinels) {
+    expect(JSON.stringify(body) + JSON.stringify(vi.mocked(console.error).mock.calls)).not.toContain(secret);
+  }
+});
+
+it("R03 sync-all continues after login_required and counts only successful Items", async () => {
+  mocks.createClient.mockResolvedValue(database(true, [item, { ...item, id: "second" }]));
+  mocks.syncPlaidItem.mockResolvedValueOnce({ status: "login_required" })
+    .mockResolvedValueOnce({ status: "synced", addedCount: 7, modifiedCount: 3, removedCount: 2 });
+  const response = await syncAll();
+  expect(response.status).toBe(409);
+  expect(await response.json()).toEqual({
+    success: false, error: "ITEM_LOGIN_REQUIRED", message: "Your bank connection needs to be updated.", plaidItemId: item.id,
+    addedCount: 7, modifiedCount: 3, removedCount: 2, busyItemCount: 0, syncedItemCount: 1,
+    failedItems: [{ plaidItemId: item.id, error: "ITEM_LOGIN_REQUIRED" }],
+  });
+  expect(mocks.syncPlaidItem.mock.calls.map(([arg]) => arg.plaidItemUuid)).toEqual([item.id, "second"]);
+  expect(mocks.recordSyncFailure).not.toHaveBeenCalled();
+});
+
+it.each(["failed", "skipped"] as const)("R03 recovery keeps sync-all priority versus %s", async (recordingStatus) => {
+  mocks.createClient.mockResolvedValue(database(true, [item, { ...item, id: "second" }, { ...item, id: "third" }]));
+  mocks.syncPlaidItem.mockResolvedValueOnce({ status: "login_required" })
+    .mockRejectedValueOnce(new SyncFailureError(sensitiveError(), recordingStatus))
+    .mockResolvedValueOnce({ status: "synced", addedCount: 2, modifiedCount: 1, removedCount: 0 });
+  const response = await syncAll();
+  expect(response.status).toBe(recordingStatus === "failed" ? 500 : 409);
+  expect(await response.json()).toEqual({
+    success: false,
+    error: recordingStatus === "failed" ? "Failed to sync transactions" : "ITEM_LOGIN_REQUIRED",
+    message: recordingStatus === "failed" ? "Some bank connections could not be synchronized. Please retry." : "Your bank connection needs to be updated.",
+    ...(recordingStatus === "failed" ? {} : { plaidItemId: item.id }),
+    addedCount: 2, modifiedCount: 1, removedCount: 0, busyItemCount: 0, syncedItemCount: 1,
+    failedItems: [
+      { plaidItemId: item.id, error: "ITEM_LOGIN_REQUIRED" },
+      { plaidItemId: "second", error: recordingStatus === "failed" ? "SYNC_FAILED" : "SYNC_SUPERSEDED" },
+    ],
+  });
+  expect(mocks.syncPlaidItem).toHaveBeenCalledTimes(3);
+});
+
+it("R05 refuses update-link for an owned revoked Item before privileged secret access", async () => {
+  const db = database();
+  const from = db.from.getMockImplementation()!;
+  db.from.mockImplementationOnce((table: string) => {
+    const chain = from(table);
+    chain.single.mockResolvedValue({ data: { ...item, status: "revoked" }, error: null });
+    return chain;
+  });
+  mocks.createClient.mockResolvedValue(db);
+  const response = await repair(itemRequest());
+  expect(response.status).toBe(409);
+  expect(await response.json()).toEqual({ error: "ITEM_REVOKED", message: "This bank connection has been disconnected." });
+  const lookup = db.from.mock.results[0].value;
+  expect(lookup.select).toHaveBeenCalledExactlyOnceWith("id, status");
+  expect(lookup.eq.mock.calls).toEqual([["user_id", item.user_id], ["id", item.id]]);
+  expect(db.from.mock.calls).toEqual([["plaid_items"]]);
+  expect(mocks.createServerRoleClient).not.toHaveBeenCalled();
+  expect(mocks.linkTokenCreate).not.toHaveBeenCalled();
+});
+
+it.each(["active", "error"])("R06 update-link still works for an owned %s Item", async (status) => {
+  const db = database();
+  const from = db.from.getMockImplementation()!;
+  db.from.mockImplementationOnce((table: string) => {
+    const chain = from(table);
+    chain.single.mockResolvedValue({ data: { ...item, status, last_sync_error: status === "error" ? "ITEM_LOGIN_REQUIRED" : null }, error: null });
+    return chain;
+  });
+  const admin = database();
+  mocks.createClient.mockResolvedValue(db);
+  mocks.createServerRoleClient.mockReturnValue(admin);
+  const response = await repair(itemRequest());
+  expect(response.status).toBe(200);
+  expect(await response.json()).toEqual({ link_token: "fixture-link-token" });
+  expect(mocks.linkTokenCreate).toHaveBeenCalledExactlyOnceWith({
+    user: { client_user_id: item.user_id }, client_name: "Takaki's Expense Tracker",
+    country_codes: ["CA"], language: "en", access_token: sentinels[0],
+  });
+  expect(admin.from.mock.calls).toEqual([["plaid_item_secrets"]]);
+  expect(admin.from.mock.results[0].value.eq).toHaveBeenCalledExactlyOnceWith("plaid_item_id", item.id);
+  expect(db.from.mock.results[0].value.eq.mock.calls).toEqual([["user_id", item.user_id], ["id", item.id]]);
+  expect(db.from.mock.results[0].value.single.mock.invocationCallOrder[0]).toBeLessThan(mocks.createServerRoleClient.mock.invocationCallOrder[0]);
+});
+
+it.each(["ERROR", "USER_PERMISSION_REVOKED", "LOGIN_REPAIRED"])("R07 webhook %s does not acknowledge a failed database write", async (code) => {
+  const db = database();
+  const from = db.from.getMockImplementation()!;
+  db.from.mockImplementationOnce((table: string) => from(table));
+  db.from.mockImplementationOnce((table: string) => {
+    const chain = from(table);
+    chain.maybeSingle.mockResolvedValue({ data: null, error: { code: "42501", message: sentinels.join(" ") } });
+    return chain;
+  });
+  // Exercise the actual Item error writer as well as the route for ERROR.
+  const actual = await vi.importActual<typeof import("@/features/plaid/server/recordItemError")>("@/features/plaid/server/recordItemError");
+  if (code === "ERROR") mocks.recordItemError.mockImplementationOnce(actual.recordItemError);
+  mocks.createServerRoleClient.mockReturnValue(db);
+  const response = await webhook(request({ item_id: item.plaid_item_id, webhook_type: "ITEM", webhook_code: code,
+    ...(code === "ERROR" ? { error: { error_code: "ITEM_LOGIN_REQUIRED" } } : {}),
+  }));
+  expect(response.status).toBe(500);
+  const body = await response.json();
+  expect(body).toEqual({ error: "Bank connection request failed" });
+  expect(db.from.mock.results[1].value.update).toHaveBeenCalledOnce();
+  expect(mocks.syncPlaidItem).not.toHaveBeenCalled();
+  expect(mocks.recordSyncFailure).not.toHaveBeenCalled();
+  for (const secret of sentinels) {
+    expect(JSON.stringify(body) + JSON.stringify(vi.mocked(console.error).mock.calls)).not.toContain(secret);
+  }
+});
+
+it.each([
+  { code: "LOGIN_REPAIRED", revoked: true }, { code: "LOGIN_REPAIRED", revoked: false },
+  { code: "ERROR", revoked: true }, { code: "ERROR", revoked: false },
+  { code: "USER_PERMISSION_REVOKED", revoked: true }, { code: "USER_PERMISSION_REVOKED", revoked: false },
+])("R08 ignores $code for revoked=$revoked or unknown Items", async ({ code, revoked }) => {
+  const db = database();
+  const from = db.from.getMockImplementation()!;
+  db.from.mockImplementationOnce((table: string) => {
+    const chain = from(table);
+    chain.maybeSingle.mockResolvedValue({ data: revoked ? { ...item, status: "revoked" } : null, error: null });
+    return chain;
+  });
+  mocks.createServerRoleClient.mockReturnValue(db);
+  const response = await webhook(request({ item_id: item.plaid_item_id, webhook_type: "ITEM", webhook_code: code, error: { error_code: "ITEM_LOGIN_REQUIRED" } }));
+  expect(response.status).toBe(200);
+  expect(await response.json()).toEqual({ ok: true, ignored: true });
+  expect(db.from.mock.calls).toEqual([["plaid_items"]]);
+  expect(db.from.mock.results[0].value.update).not.toHaveBeenCalled();
+  expect(mocks.recordItemError).not.toHaveBeenCalled();
+  expect(mocks.recordSyncFailure).not.toHaveBeenCalled();
+  expect(mocks.syncPlaidItem).not.toHaveBeenCalled();
 });

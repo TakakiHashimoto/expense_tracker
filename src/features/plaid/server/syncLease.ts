@@ -21,10 +21,11 @@ export async function aquireSyncLease({
     .update({ sync_lock_token: token, sync_lock_expires_at: expiresAt })
     .eq("id", plaidItemUuid)
     .eq("user_id", userId)
+    .neq("status", "revoked")
     .or(
       `sync_lock_expires_at.is.null,sync_lock_expires_at.lt.${now.toISOString()}`,
     )
-    .select("transactions_cursor")
+    .select("transactions_cursor, status, last_sync_error, plaid_item_id")
     .maybeSingle();
 
   if (error) {
@@ -36,5 +37,12 @@ export async function aquireSyncLease({
     return { acquired: false as const };
   }
 
-  return { acquired: true as const, token, cursor: data.transactions_cursor };
+  return {
+    acquired: true as const,
+    token,
+    cursor: data.transactions_cursor,
+    providerItemId: data.plaid_item_id,
+    loginRequired:
+      data.status === "error" && data.last_sync_error === "ITEM_LOGIN_REQUIRED",
+  };
 }

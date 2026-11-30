@@ -64,7 +64,7 @@ beforeEach(() => {
   vi.resetAllMocks();
   vi.spyOn(console, "error").mockImplementation(() => {});
   mocks.client.mockReturnValue(sdkClient());
-  mocks.acquire.mockResolvedValue({ acquired: true, token: "token", cursor: "same-cursor" });
+  mocks.acquire.mockResolvedValue({ acquired: true, token: "token", cursor: "same-cursor", providerItemId: "provider-item", loginRequired: false });
   mocks.sync.mockResolvedValue({ added: [], modified: [], removed: [], cursor: "same-cursor" });
   mocks.record.mockResolvedValue(true);
 });

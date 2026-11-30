@@ -1,4 +1,4 @@
-import { afterEach, beforeEach, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { SupabaseClient } from "@supabase/supabase-js";
 import type { PlaidApi } from "plaid";
 import { sensitiveError, sentinels } from "./fixtures";
@@ -9,6 +9,7 @@ import {
 
 const mocks = vi.hoisted(() => ({
   acquire: vi.fn(),
+  itemGet: vi.fn(),
   sync: vi.fn(),
   fetch: vi.fn(),
   accounts: vi.fn(),
@@ -44,7 +45,7 @@ import { SyncCommitUnconfirmedError } from "@/features/plaid/server/db";
 
 const args = {
   supabase: {} as SupabaseClient,
-  plaidClient: {} as PlaidApi,
+  plaidClient: { itemGet: mocks.itemGet } as unknown as PlaidApi,
   userId: "user",
   plaidItemUuid: "item",
   accessToken: sentinels[0],
@@ -57,6 +58,8 @@ beforeEach(() => {
     acquired: true,
     token: "original-token",
     cursor: "original-cursor",
+    providerItemId: "provider-item",
+    loginRequired: false,
   });
   mocks.sync.mockResolvedValue({
     added: [],
@@ -190,6 +193,8 @@ it("forwards a null lease cursor and can skip account refresh", async () => {
     acquired: true,
     token: "original-token",
     cursor: null,
+    providerItemId: "provider-item",
+    loginRequired: false,
   });
   mocks.commit.mockRejectedValue(new Error("fixture"));
   await expect(
@@ -352,6 +357,8 @@ it("forwards a null cursor to account persistence", async () => {
     acquired: true,
     token: "original-token",
     cursor: null,
+    providerItemId: "provider-item",
+    loginRequired: false,
   });
 
   await syncPlaidItem(args);
@@ -362,4 +369,219 @@ it("forwards a null cursor to account persistence", async () => {
       expectedCursor: null,
     }),
   );
+});
+
+// These tests exercise the real worker and error classification. Provider and
+// database transports are mocked; they do not prove PostgreSQL lock behavior.
+describe("Item state recovery", () => {
+  const healthy = { data: { item: { item_id: "provider-item", error: null } } };
+  const stillRequired = {
+    data: { item: { item_id: "provider-item", error: { error_code: "ITEM_LOGIN_REQUIRED", error_message: sentinels.join(" ") } } },
+  };
+  beforeEach(() => {
+    mocks.acquire.mockResolvedValue({
+      acquired: true, token: "original-token", cursor: "original-cursor",
+      providerItemId: "provider-item", loginRequired: true,
+    });
+    mocks.itemGet.mockResolvedValue(healthy);
+  });
+  afterEach(() => {
+    // W14/W15: every acquired recovery exit uses the ORIGINAL fence, and logs
+    // never include provider responses, credentials, or financial payloads.
+    expect(mocks.release).toHaveBeenCalledExactlyOnceWith({
+      supabase: args.supabase, userId: "user", plaidItemUuid: "item", token: "original-token",
+    });
+    for (const secret of sentinels) {
+      expect(JSON.stringify(vi.mocked(console.error).mock.calls)).not.toContain(secret);
+    }
+  });
+  function noFinancialWork() {
+    for (const fn of [mocks.sync, mocks.fetch, mocks.accounts, mocks.commit]) {
+      expect(fn).not.toHaveBeenCalled();
+    }
+  }
+  function recorded(errorCode = "SYNC_FAILED", requiresUpdate = false) {
+    expect(mocks.record).toHaveBeenCalledExactlyOnceWith({
+      supabase: args.supabase, userId: "user", plaidItemUuid: "item",
+      leaseToken: "original-token", expectedCursor: "original-cursor", errorCode, requiresUpdate,
+    });
+    expect(mocks.record.mock.invocationCallOrder[0]).toBeLessThan(mocks.release.mock.invocationCallOrder[0]);
+  }
+
+  it.each([false, true])("W01 active Item skips itemGet, accounts-first=%s", async (refreshAccountsFirst) => {
+    mocks.acquire.mockResolvedValue({
+      acquired: true, token: "original-token", cursor: "original-cursor",
+      providerItemId: "provider-item", loginRequired: false,
+    });
+    await expect(syncPlaidItem({ ...args, refreshAccountsFirst })).resolves.toEqual({
+      status: "synced", addedCount: 0, modifiedCount: 0, removedCount: 0,
+    });
+    expect(mocks.itemGet).not.toHaveBeenCalled();
+    expect(mocks.sync).toHaveBeenCalledOnce();
+    expect(mocks.fetch).toHaveBeenCalledOnce();
+    expect(mocks.commit).toHaveBeenCalledOnce();
+    expect(mocks.record).not.toHaveBeenCalled();
+  });
+
+  it.each([false, true])("W02/W03 waits for confirmed recovery before financial work, accounts-first=%s", async (refreshAccountsFirst) => {
+    let resolveItem!: (response: typeof healthy) => void;
+    let entered!: () => void;
+    const started = new Promise<void>((resolve) => { entered = resolve; });
+    mocks.itemGet.mockImplementation(() => {
+      entered();
+      return new Promise<typeof healthy>((resolve) => { resolveItem = resolve; });
+    });
+    const pending = syncPlaidItem({ ...args, refreshAccountsFirst });
+    await started;
+    noFinancialWork();
+    expect(mocks.record).not.toHaveBeenCalled();
+    expect(mocks.release).not.toHaveBeenCalled();
+    resolveItem(healthy);
+    await expect(pending).resolves.toEqual({ status: "synced", addedCount: 0, modifiedCount: 0, removedCount: 0 });
+    expect(mocks.itemGet).toHaveBeenCalledExactlyOnceWith({ access_token: args.accessToken });
+    for (const fn of [mocks.fetch, mocks.sync]) {
+      expect(mocks.itemGet.mock.invocationCallOrder[0]).toBeLessThan(fn.mock.invocationCallOrder[0]);
+    }
+    const first = refreshAccountsFirst ? mocks.accounts : mocks.sync;
+    const second = refreshAccountsFirst ? mocks.sync : mocks.accounts;
+    expect(first.mock.invocationCallOrder[0]).toBeLessThan(second.mock.invocationCallOrder[0]);
+    expect(mocks.commit).toHaveBeenCalledExactlyOnceWith({
+      userId: "user", itemUuid: "item", leaseToken: "original-token", expectedCursor: "original-cursor",
+      cursor: "next-cursor", added: [], modified: [], removed: [],
+    });
+    expect(second.mock.invocationCallOrder[0]).toBeLessThan(mocks.commit.mock.invocationCallOrder[0]);
+    expect(mocks.record).not.toHaveBeenCalled();
+  });
+
+  it("W04 does not return login_required before fenced recording succeeds", async () => {
+    mocks.itemGet.mockResolvedValue(stillRequired);
+    let finish!: (value: boolean) => void;
+    let entered!: () => void;
+    const started = new Promise<void>((resolve) => { entered = resolve; });
+    mocks.record.mockImplementation(() => {
+      entered();
+      return new Promise<boolean>((resolve) => { finish = resolve; });
+    });
+    let settled = false;
+    const pending = syncPlaidItem(args).finally(() => { settled = true; });
+    await started;
+    expect(settled).toBe(false);
+    expect(mocks.release).not.toHaveBeenCalled();
+    noFinancialWork();
+    finish(true);
+    await expect(pending).resolves.toEqual({ status: "login_required" });
+    recorded("ITEM_LOGIN_REQUIRED", true);
+  });
+
+  it.each([false, "error"] as const)("W05/W06 never reports login_required when recording=%s", async (outcome) => {
+    mocks.itemGet.mockResolvedValue(stillRequired);
+    if (outcome === false) mocks.record.mockResolvedValue(false);
+    else mocks.record.mockRejectedValue(sensitiveError());
+    await expect(syncPlaidItem(args)).rejects.toMatchObject({
+      name: "SyncFailureError", recordingStatus: outcome === false ? "skipped" : "failed",
+      accountRefreshStatus: "not_completed", originalError: { name: "ItemStillRequiresLoginError" },
+    });
+    noFinancialWork();
+    recorded("ITEM_LOGIN_REQUIRED", true);
+  });
+
+  it("W07 rejects a healthy response for a different provider Item", async () => {
+    mocks.itemGet.mockResolvedValue({ data: { item: { item_id: "different-item", error: null } } });
+    await expect(syncPlaidItem(args)).rejects.toMatchObject({
+      recordingStatus: "recorded", originalError: { message: "Plaid Item recovery response is invalid" },
+    });
+    noFinancialWork(); recorded();
+  });
+
+  it.each([
+    { name: "null item", response: { data: { item: null } } },
+    { name: "undefined item", response: { data: { item: undefined } } },
+    { name: "missing item_id", response: { data: { item: { error: null } } } },
+    { name: "numeric item_id", response: { data: { item: { item_id: 42, error: null } } } },
+    { name: "null item_id", response: { data: { item: { item_id: null, error: null } } } },
+    { name: "undefined error", response: { data: { item: { item_id: "provider-item", error: undefined } } } },
+    { name: "missing error", response: { data: { item: { item_id: "provider-item" } } } },
+    { name: "empty error", response: { data: { item: { item_id: "provider-item", error: {} } } } },
+    { name: "false error", response: { data: { item: { item_id: "provider-item", error: false } } } },
+    { name: "null response", response: null },
+    { name: "undefined response", response: undefined },
+    { name: "missing data", response: {} },
+    { name: "malformed structure", response: { item: { item_id: "provider-item", error: null } } },
+  ])("W08 fails closed for $name", async ({ response }) => {
+    mocks.itemGet.mockResolvedValue(response);
+    await expect(syncPlaidItem(args)).rejects.toMatchObject({
+      name: "SyncFailureError", recordingStatus: "recorded", accountRefreshStatus: "not_completed",
+    });
+    noFinancialWork(); recorded();
+  });
+
+  it("W09 rejects embedded INSTITUTION_DOWN without treating recovery as confirmed", async () => {
+    mocks.itemGet.mockResolvedValue({ data: { item: {
+      item_id: "provider-item", error: { error_code: "INSTITUTION_DOWN", error_message: sentinels.join(" ") },
+    } } });
+    await expect(syncPlaidItem(args)).rejects.toMatchObject({
+      recordingStatus: "recorded", originalError: { message: "Plaid Item recovery could not be confirmed" },
+    });
+    // An unconfirmed recovery response is conservatively SYNC_FAILED. The new
+    // SQL preserves the existing login-required marker (source review only).
+    noFinancialWork(); recorded();
+  });
+
+  it("W10 timeout records with the original fence and requiresUpdate=false", async () => {
+    const error = Object.assign(new Error(sentinels.join(" ")), { code: "ETIMEDOUT" });
+    mocks.itemGet.mockRejectedValue(error);
+    await expect(syncPlaidItem(args)).rejects.toMatchObject({ originalError: error, recordingStatus: "recorded" });
+    noFinancialWork(); recorded();
+    expect(console.error).toHaveBeenCalledWith({ event: "plaid_operation_failed", operation: "check_item_status", code: "ETIMEDOUT" });
+  });
+
+  it.each([true, false, "error"] as const)("W11 preserves HTTP login error classification with recording=%s", async (outcome) => {
+    const original = sensitiveError("ITEM_LOGIN_REQUIRED");
+    mocks.itemGet.mockRejectedValue(original);
+    if (outcome === "error") mocks.record.mockRejectedValue(sensitiveError());
+    else mocks.record.mockResolvedValue(outcome);
+    await expect(syncPlaidItem(args)).rejects.toMatchObject({
+      originalError: original, recordingStatus: outcome === true ? "recorded" : outcome === false ? "skipped" : "failed",
+    });
+    noFinancialWork(); recorded("ITEM_LOGIN_REQUIRED", true);
+    expect(console.error).toHaveBeenCalledWith({ event: "plaid_operation_failed", operation: "check_item_status", code: "ITEM_LOGIN_REQUIRED", httpStatus: 503 });
+  });
+
+  it.each([
+    { stage: "sync", first: false, accountStatus: "not_completed" },
+    { stage: "sync", first: true, accountStatus: "succeeded" },
+    { stage: "fetch", first: false, accountStatus: "not_completed" },
+    { stage: "fetch", first: true, accountStatus: "not_completed" },
+  ] as const)("W12 recovery succeeds then $stage fails, accounts-first=$first", async ({ stage, first, accountStatus }) => {
+    const original = sensitiveError("INSTITUTION_DOWN");
+    mocks[stage].mockRejectedValue(original);
+    await expect(syncPlaidItem({ ...args, refreshAccountsFirst: first })).rejects.toMatchObject({
+      originalError: original, recordingStatus: "recorded", accountRefreshStatus: accountStatus,
+    });
+    expect(mocks.itemGet).toHaveBeenCalledOnce();
+    expect(mocks.commit).not.toHaveBeenCalled();
+    recorded("INSTITUTION_DOWN", false);
+  });
+
+  it("W13 recovery does not change unknown transaction commit outcome handling", async () => {
+    const original = new SyncCommitUnconfirmedError(sensitiveError());
+    mocks.commit.mockRejectedValue(original);
+    await expect(syncPlaidItem(args)).rejects.toMatchObject({
+      originalError: original, recordingStatus: "failed", accountRefreshStatus: "succeeded",
+    });
+    expect(mocks.itemGet).toHaveBeenCalledOnce();
+    expect(mocks.record).not.toHaveBeenCalled();
+  });
+
+  it.each(["fenced", "unconfirmed"] as const)("W14 account persistence %s after recovery still releases", async (kind) => {
+    const original = kind === "fenced" ? new AccountFencingRejectedError() : new AccountCommitUnconfirmedError(sensitiveError());
+    mocks.accounts.mockRejectedValue(original);
+    await expect(syncPlaidItem({ ...args, refreshAccountsFirst: true })).rejects.toMatchObject({
+      originalError: original, recordingStatus: kind === "fenced" ? "skipped" : "failed",
+      accountRefreshStatus: kind === "fenced" ? "not_completed" : "unconfirmed",
+    });
+    expect(mocks.sync).not.toHaveBeenCalled();
+    expect(mocks.commit).not.toHaveBeenCalled();
+    expect(mocks.record).not.toHaveBeenCalled();
+  });
 });

@@ -98,6 +98,17 @@ async function handlePost(request: NextRequest) {
         );
       }
 
+      if (data.status === "login_required") {
+        return NextResponse.json(
+          {
+            error: "ITEM_LOGIN_REQUIRED",
+            message: "Your bank connection needs to be updated.",
+            plaidItemId: plaid_item_uuid,
+          },
+          { status: 409 },
+        );
+      }
+
       return NextResponse.json({
         success: true,
         addedCount: data.addedCount,
@@ -106,7 +117,9 @@ async function handlePost(request: NextRequest) {
       });
     } catch (syncError) {
       const originalError =
-        syncError instanceof SyncFailureError ? syncError.originalError : syncError;
+        syncError instanceof SyncFailureError
+          ? syncError.originalError
+          : syncError;
       logPlaidError("sync_transactions", originalError);
       if (
         syncError instanceof SyncFailureError &&

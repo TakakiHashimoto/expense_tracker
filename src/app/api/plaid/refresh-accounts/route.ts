@@ -80,6 +80,19 @@ async function handlePost(req: NextRequest) {
         );
       }
 
+      if (result.status === "login_required") {
+        return NextResponse.json(
+          {
+            error: "ITEM_LOGIN_REQUIRED",
+            message: "Your bank connection needs to be updated.",
+            plaidItemId: plaidItem.id,
+            accountRefreshSucceeded: false,
+            accountRefreshStatus: "not_completed",
+          },
+          { status: 409 },
+        );
+      }
+
       return NextResponse.json({
         success: true,
         accountRefreshSucceeded: true,
