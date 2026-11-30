@@ -33,12 +33,15 @@ async function handlePost(req: NextRequest) {
   // get information needed for syncPlaidItem
   const { data: plaidItem, error: plaidError } = await supabase
     .from("plaid_items")
-    .select("id, user_id, plaid_item_id, transactions_cursor")
+    .select("id, user_id, plaid_item_id, status")
     .eq("plaid_item_id", body.item_id)
-    .single();
+    .maybeSingle();
 
-  if (!plaidItem || plaidError) {
-    logPlaidError("webhook", plaidError);
+  if (plaidError) {
+    throw new Error("Failed to fetch Plaid Item", { cause: plaidError });
+  }
+
+  if (!plaidItem || plaidItem.status === "revoked") {
     return NextResponse.json({ ok: true, ignored: true });
   }
 
@@ -65,32 +68,59 @@ async function handlePost(req: NextRequest) {
     body.webhook_type === "ITEM" &&
     body.webhook_code === "USER_PERMISSION_REVOKED"
   ) {
-    const { error } = await supabase
+    const { data: revokedItem, error } = await supabase
       .from("plaid_items")
-      .update({ status: "revoked", updated_at: new Date().toISOString() })
+      .update({
+        status: "revoked",
+        updated_at: new Date().toISOString(),
+        sync_lock_token: null,
+        sync_lock_expires_at: null,
+      })
       .eq("id", plaidItem.id)
-      .eq("user_id", plaidItem.user_id);
+      .eq("user_id", plaidItem.user_id)
+      .neq("status", "revoked")
+      .select("id")
+      .maybeSingle();
+
     if (error) {
-      throw new Error("Failed to change status for this item");
+      throw new Error("Failed to revoke Plaid Item", { cause: error });
     }
 
-    return NextResponse.json(
-      { ok: true, message: "This item has become revoked" },
-      { status: 200 },
-    );
+    if (!revokedItem) {
+      return NextResponse.json({ ok: true, ignored: true });
+    }
+
+    return NextResponse.json({
+      ok: true,
+      message: "This item has become revoked",
+    });
   }
 
   if (body.webhook_type === "ITEM" && body.webhook_code === "LOGIN_REPAIRED") {
     const now = new Date().toISOString();
 
-    const { error } = await supabase
+    const { data: repairedItem, error } = await supabase
       .from("plaid_items")
-      .update({ status: "active", last_sync_error: null, updated_at: now })
+      .update({
+        status: "active",
+        last_sync_error: null,
+        updated_at: now,
+        sync_lock_token: null,
+        sync_lock_expires_at: null,
+      })
       .eq("id", plaidItem.id)
-      .eq("user_id", plaidItem.user_id);
+      .eq("user_id", plaidItem.user_id)
+      .eq("status", "error")
+      .eq("last_sync_error", "ITEM_LOGIN_REQUIRED")
+      .select("id")
+      .maybeSingle();
 
     if (error) {
       throw new Error("Failed to record repaired Plaid Item", { cause: error });
+    }
+
+    if (!repairedItem) {
+      return NextResponse.json({ ok: true, ignored: true });
     }
 
     return NextResponse.json({ ok: true });
@@ -130,6 +160,15 @@ async function handlePost(req: NextRequest) {
           { ok: false, retry: true, reason: "SYNC_ALREADY_IN_PROGRESS" },
           { status: 429, headers: { "Retry-After": "30" } },
         );
+      }
+
+      if (result.status === "login_required") {
+        return NextResponse.json({
+          ok: true,
+          error: "ITEM_LOGIN_REQUIRED",
+          message: "Your bank connection needs to be updated.",
+          plaidItemId: plaidItem.id,
+        });
       }
 
       return NextResponse.json({

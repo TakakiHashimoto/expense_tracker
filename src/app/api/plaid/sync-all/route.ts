@@ -105,15 +105,27 @@ async function handlePost() {
           continue;
         }
 
+        if (result.status === "login_required") {
+          failedItems.push({
+            plaidItemId: plaidItem.id,
+            error: "ITEM_LOGIN_REQUIRED",
+          });
+
+          continue;
+        }
+
         addedCount += result.addedCount;
         modifiedCount += result.modifiedCount;
         removedCount += result.removedCount;
         syncedCount += 1;
       } catch (syncError) {
         const originalError =
-          syncError instanceof SyncFailureError ? syncError.originalError : syncError;
+          syncError instanceof SyncFailureError
+            ? syncError.originalError
+            : syncError;
         logPlaidError("sync_all", originalError);
-        let error: "SYNC_SUPERSEDED" | "ITEM_LOGIN_REQUIRED" | "SYNC_FAILED" = "SYNC_FAILED";
+        let error: "SYNC_SUPERSEDED" | "ITEM_LOGIN_REQUIRED" | "SYNC_FAILED" =
+          "SYNC_FAILED";
         if (syncError instanceof SyncFailureError) {
           if (syncError.recordingStatus === "skipped") {
             error = "SYNC_SUPERSEDED";
@@ -136,11 +148,17 @@ async function handlePost() {
       return NextResponse.json(
         {
           success: false,
-          error: failure.error === "SYNC_FAILED" ? "Failed to sync transactions" : failure.error,
-          message: failure.error === "ITEM_LOGIN_REQUIRED"
-            ? "Your bank connection needs to be updated."
-            : "Some bank connections could not be synchronized. Please retry.",
-          ...(failure.error === "ITEM_LOGIN_REQUIRED" ? { plaidItemId: failure.plaidItemId } : {}),
+          error:
+            failure.error === "SYNC_FAILED"
+              ? "Failed to sync transactions"
+              : failure.error,
+          message:
+            failure.error === "ITEM_LOGIN_REQUIRED"
+              ? "Your bank connection needs to be updated."
+              : "Some bank connections could not be synchronized. Please retry.",
+          ...(failure.error === "ITEM_LOGIN_REQUIRED"
+            ? { plaidItemId: failure.plaidItemId }
+            : {}),
           addedCount,
           modifiedCount,
           removedCount,

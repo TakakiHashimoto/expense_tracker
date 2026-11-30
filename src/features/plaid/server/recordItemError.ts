@@ -20,6 +20,8 @@ export async function recordItemError({
       last_sync_error: "ITEM_LOGIN_REQUIRED",
       status: "error",
       updated_at: new Date().toISOString(),
+      sync_lock_token: null,
+      sync_lock_expires_at: null,
     })
     .eq("user_id", userId)
     .eq("id", plaidItemUuid)

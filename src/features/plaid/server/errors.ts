@@ -57,6 +57,7 @@ const OPERATIONS = [
 
   // Atomic Sync stages
   "acquire_lease",
+  "check_item_status",
   "plaid_transactions",
   "fetch_accounts",
   "atomic_commit",
@@ -87,7 +88,8 @@ export function logPlaidError(operation: PlaidOperation, error: unknown): void {
   let code = "UNKNOWN_ERROR";
   let httpStatus: number | undefined;
   try {
-    const directCode = record(error)?.code ?? record(record(error)?.cause)?.code;
+    const directCode =
+      record(error)?.code ?? record(record(error)?.cause)?.code;
     code =
       getPlaidError(error)?.error_code ??
       (typeof directCode === "string" && OTHER_CODES.has(directCode)

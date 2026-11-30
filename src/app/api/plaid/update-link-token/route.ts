@@ -46,7 +46,7 @@ async function handlePost(request: NextRequest) {
 
     const { data: plaidItem, error: plaidItemError } = await supabase
       .from("plaid_items")
-      .select("id")
+      .select("id, status")
       .eq("user_id", user.id)
       .eq("id", plaid_item_uuid)
       .single();
@@ -55,6 +55,16 @@ async function handlePost(request: NextRequest) {
       return NextResponse.json(
         { error: "Plaid Item not found" },
         { status: 404 },
+      );
+    }
+
+    if (plaidItem.status === "revoked") {
+      return NextResponse.json(
+        {
+          error: "ITEM_REVOKED",
+          message: "This bank connection has been disconnected.",
+        },
+        { status: 409 },
       );
     }
 
