@@ -25,6 +25,9 @@ const PLAID_CODES = new Set([
   "TRANSACTIONS_SYNC_MUTATION_DURING_PAGINATION",
 ]);
 const OTHER_CODES = new Set([
+  "PROVIDER_TIMEOUT", "SYNC_DEADLINE_EXCEEDED", "SYNC_PAGINATION_LIMIT", "DATABASE_TIMEOUT", "DATABASE_TRANSPORT_ERROR",
+  "ERR_CANCELED", "ERR_BAD_RESPONSE", "ENOTFOUND", "EAI_AGAIN",
+  "CERT_HAS_EXPIRED", "UNABLE_TO_VERIFY_LEAF_SIGNATURE", "ERR_TLS_CERT_ALTNAME_INVALID",
   "23503",
   "23505",
   "23514",
@@ -42,6 +45,7 @@ const OTHER_CODES = new Set([
 ]);
 
 const OPERATIONS = [
+  "authenticate",
   "link_token",
   "exchange",
   "add_account",
@@ -117,4 +121,14 @@ export function logPlaidError(operation: PlaidOperation, error: unknown): void {
   } catch {
     // A logging sink failure must not change synchronization or lease cleanup.
   }
+}
+
+/** Only complete, known Plaid validation responses establish a rejected exchange. */
+export function isConfirmedExchangeRejection(error: unknown): boolean {
+  try {
+    const code = getPlaidError(error)?.error_code;
+    const status = record(record(error)?.response)?.status;
+    return typeof status === "number" && status >= 400 && status < 500 &&
+      code !== undefined && ["INVALID_PUBLIC_TOKEN", "INVALID_API_KEYS", "INVALID_REQUEST", "INVALID_FIELD", "MISSING_FIELDS"].includes(code);
+  } catch { return false; }
 }

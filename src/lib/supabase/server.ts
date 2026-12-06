@@ -1,4 +1,5 @@
 import "server-only";
+import { deadlineFetch } from "@/features/plaid/server/deadline";
 
 import { createServerClient } from "@supabase/ssr";
 import { cookies } from "next/headers";
@@ -11,6 +12,7 @@ export async function createClient() {
     process.env.NEXT_PUBLIC_SUPABASE_URL!,
     process.env.NEXT_PUBLIC_SUPABASE_PUBLISHABLE_KEY!,
     {
+      global: { fetch: deadlineFetch },
       cookies: {
         getAll() {
           return cookieStore.getAll();

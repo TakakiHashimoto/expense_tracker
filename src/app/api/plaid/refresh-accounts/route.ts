@@ -1,5 +1,7 @@
+import { preparation } from "@/features/plaid/server/deadline";
 import { logPlaidError } from "@/features/plaid/server/errors";
 import { withPlaidErrorBoundary } from "../lib/error-boundary";
+import { BODY_LIMITS, readJsonObject } from "../lib/requestBody";
 import { grabUser } from "@/lib/getUser";
 import { createClient } from "@/lib/supabase/server";
 import { NextRequest, NextResponse } from "next/server";
@@ -10,9 +12,9 @@ import { SyncFailureError } from "@/features/plaid/server/syncFailureError";
 import { SyncCommitUnconfirmedError } from "@/features/plaid/server/db";
 
 async function handlePost(req: NextRequest) {
-  const { plaidItemUuid } = await req.json();
+  const { plaidItemUuid } = await readJsonObject(req, BODY_LIMITS.id);
 
-  if (!plaidItemUuid) {
+  if (typeof plaidItemUuid !== "string" || plaidItemUuid === "") {
     return NextResponse.json(
       { error: "plaid item uuid is missing" },
       { status: 400 },
@@ -20,16 +22,19 @@ async function handlePost(req: NextRequest) {
   }
 
   try {
-    const supabase = await createClient();
-    const user = await grabUser(supabase);
+    const { supabase, user } = await preparation(async () => {
+      const supabase = await createClient();
+      const user = await grabUser(supabase);
+      return { supabase, user };
+    });
 
     // get plaid id
-    const { data: plaidItem, error: plaidError } = await supabase
+    const { data: plaidItem, error: plaidError } = await preparation(() => supabase
       .from("plaid_items")
       .select("id, transactions_cursor")
       .eq("user_id", user.id)
       .eq("id", plaidItemUuid)
-      .single();
+      .retry(false).single());
 
     if (!plaidItem || plaidError) {
       return NextResponse.json(
@@ -41,11 +46,11 @@ async function handlePost(req: NextRequest) {
     // get access token
     const serverSupabase = createServerRoleClient();
 
-    const { data: accessToken, error: secretError } = await serverSupabase
+    const { data: accessToken, error: secretError } = await preparation(() => serverSupabase
       .from("plaid_item_secrets")
       .select("access_token")
       .eq("plaid_item_id", plaidItem.id)
-      .single();
+      .retry(false).single());
 
     if (!accessToken || secretError) {
       return NextResponse.json(
@@ -188,3 +193,5 @@ async function handlePost(req: NextRequest) {
 }
 
 export const POST = withPlaidErrorBoundary("refresh_accounts", handlePost);
+
+export const maxDuration = 60;

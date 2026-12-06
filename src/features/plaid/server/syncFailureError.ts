@@ -9,11 +9,14 @@ export type AccountRefreshStatus =
   | "succeeded"
   | "unconfirmed";
 
+export type CleanupOutcome = { release: "not_attempted" | "confirmed" | "rejected" | "unconfirmed" };
+
 export class SyncFailureError extends Error {
   constructor(
     public readonly originalError: unknown,
     public readonly recordingStatus: FailureRecordingStatus,
     public readonly accountRefreshStatus: AccountRefreshStatus = "not_requested",
+    public readonly cleanupOutcome?: CleanupOutcome,
   ) {
     super("Plaid sync failed", { cause: originalError });
 

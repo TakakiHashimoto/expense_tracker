@@ -1,4 +1,5 @@
 import "server-only";
+import { withItemDeadline, preparation, providerRequest, cleanup, deadlineCode, LIMITS } from "./deadline";
 
 import { SupabaseClient } from "@supabase/supabase-js";
 import { syncTransactions } from "./sync";
@@ -6,13 +7,14 @@ import { PlaidApi } from "plaid";
 import { fetchPlaidAccounts } from "./accounts";
 import { persistPlaidAccounts } from "./persitstPlaidAccounts";
 import { persistSyncResult, SyncCommitUnconfirmedError } from "./db";
-import { aquireSyncLease } from "./syncLease";
+import { aquireSyncLease, LeaseAcquisitionRejectedError } from "./syncLease";
 import { unlockLease } from "./unlockRelase";
 import { getPlaidError, logPlaidError, type PlaidOperation } from "./errors";
 import {
   SyncFailureError,
   type FailureRecordingStatus,
   type AccountRefreshStatus,
+  type CleanupOutcome,
 } from "./syncFailureError";
 import {
   AccountFencingRejectedError,
@@ -60,7 +62,11 @@ async function traceSyncStage<T>(
   }
 }
 
-export async function syncPlaidItem({
+export function syncPlaidItem(args: ArgTypes): Promise<SyncPlaidItemResult> {
+  return withItemDeadline(args.refreshAccount, () => syncItem(args));
+}
+
+async function syncItem({
   supabase,
   userId,
   plaidClient,
@@ -69,16 +75,35 @@ export async function syncPlaidItem({
   refreshAccount,
   refreshAccountsFirst = false,
 }: ArgTypes): Promise<SyncPlaidItemResult> {
-  // aquire owner ship and whoever owns owenership gets cursor.
-  const lease = await traceSyncStage("acquire_lease", () =>
-    aquireSyncLease({ plaidItemUuid, supabase, userId }),
-  );
+  const attemptedToken = crypto.randomUUID();
+  let leaseAttempted = false;
+  let lease: Awaited<ReturnType<typeof aquireSyncLease>>;
+  try {
+    // Outcome-sensitive write: an acquisition observed before the timeout is
+    // kept (and later released by the normal cleanup path).
+    lease = await preparation(() => {
+      leaseAttempted = true;
+      return traceSyncStage("acquire_lease", () =>
+        aquireSyncLease({ plaidItemUuid, supabase, userId, token: attemptedToken }));
+    }, { policy: "observe" });
+  } catch (error) {
+    // The UPDATE may have committed without a response. Cleanup is conditional
+    // on our attempted token; a delayed acquisition can still outlive cleanup.
+    // A complete PostgREST rejection confirms that nothing was written.
+    try {
+      if (leaseAttempted && !(error instanceof LeaseAcquisitionRejectedError)) {
+        await cleanup("unlock", () => unlockLease({ plaidItemUuid, userId, supabase, token: attemptedToken }));
+      }
+    } catch (releaseError) { logPlaidError("release_lease", releaseError); }
+    throw error;
+  }
 
   // if operation is locked
   if (!lease.acquired) {
     return { status: "busy" as const };
   }
 
+  const cleanupOutcome: CleanupOutcome = { release: "not_attempted" };
   let accountRefreshStatus: AccountRefreshStatus = refreshAccount
     ? "not_completed"
     : "not_requested";
@@ -108,7 +133,9 @@ export async function syncPlaidItem({
   try {
     if (lease.loginRequired) {
       const response = await traceSyncStage("check_item_status", () =>
-        plaidClient.itemGet({ access_token: accessToken }),
+        // Outcome-sensitive: a login requirement observed before the timeout
+        // must not be replaced by a generic deadline classification.
+        providerRequest((options) => plaidClient.itemGet({ access_token: accessToken }, options), LIMITS.request, "observe"),
       );
 
       const item = response?.data?.item;
@@ -173,17 +200,17 @@ export async function syncPlaidItem({
     if (syncError instanceof AccountCommitUnconfirmedError) {
       accountRefreshStatus = "unconfirmed";
 
-      throw new SyncFailureError(syncError, "failed", accountRefreshStatus);
+      throw new SyncFailureError(syncError, "failed", accountRefreshStatus, cleanupOutcome);
     }
 
     // Account persistence was rejected by fencing.
     if (syncError instanceof AccountFencingRejectedError) {
-      throw new SyncFailureError(syncError, "skipped", accountRefreshStatus);
+      throw new SyncFailureError(syncError, "skipped", accountRefreshStatus, cleanupOutcome);
     }
 
     // Transaction persistence outcome is unknown.
     if (syncError instanceof SyncCommitUnconfirmedError) {
-      throw new SyncFailureError(syncError, "failed", accountRefreshStatus);
+      throw new SyncFailureError(syncError, "failed", accountRefreshStatus, cleanupOutcome);
     }
 
     const recoveryLoginRequired =
@@ -191,14 +218,14 @@ export async function syncPlaidItem({
     const plaidError = getPlaidError(syncError);
     const errorCode = recoveryLoginRequired
       ? "ITEM_LOGIN_REQUIRED"
-      : (plaidError?.error_code ?? "SYNC_FAILED");
+      : (plaidError?.error_code ?? deadlineCode(syncError) ?? "SYNC_FAILED");
 
     const requiresUpdate = errorCode === "ITEM_LOGIN_REQUIRED";
 
     let recordingStatus: FailureRecordingStatus = "failed";
 
     try {
-      const recorded = await recordSyncFailure({
+      const recorded = await cleanup("record", () => recordSyncFailure({
         supabase,
         userId,
         plaidItemUuid,
@@ -206,7 +233,7 @@ export async function syncPlaidItem({
         expectedCursor: lease.cursor,
         errorCode,
         requiresUpdate,
-      });
+      }));
 
       recordingStatus = recorded ? "recorded" : "skipped";
     } catch (recordError) {
@@ -221,16 +248,19 @@ export async function syncPlaidItem({
       syncError,
       recordingStatus,
       accountRefreshStatus,
+      cleanupOutcome,
     );
   } finally {
     try {
-      await unlockLease({
+      const released = await cleanup("unlock", () => unlockLease({
         plaidItemUuid,
         userId,
         supabase,
         token: lease.token,
-      });
+      }));
+      cleanupOutcome.release = released ? "confirmed" : "rejected";
     } catch (error) {
+      cleanupOutcome.release = "unconfirmed";
       logPlaidError("release_lease", error);
     }
   }

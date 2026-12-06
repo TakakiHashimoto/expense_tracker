@@ -1,24 +1,24 @@
+import { SyncCommitUnconfirmedError } from "@/features/plaid/server/db";
+import { AccountCommitUnconfirmedError } from "@/features/plaid/server/rpcCommitOutcome";
+import { preparation, canStartItem } from "@/features/plaid/server/deadline";
+import { createPlaidClient } from "../lib/plaid.helper";
 import { getPlaidError, logPlaidError } from "@/features/plaid/server/errors";
 import { withPlaidErrorBoundary } from "../lib/error-boundary";
 import { syncPlaidItem } from "@/features/plaid/server/syncPlaidItem";
 import { createClient } from "@/lib/supabase/server";
 import { createServerRoleClient } from "@/lib/supabase/server-role";
 import { NextResponse } from "next/server";
-import { Configuration, PlaidApi, PlaidEnvironments } from "plaid";
+
 import { SyncFailureError } from "@/features/plaid/server/syncFailureError";
 
-const plaidClientId = process.env.PLAID_CLIENT_ID;
-const plaidEnv = process.env.PLAID_ENV || "sandbox";
-const plaidSecret = process.env.PLAID_SECRET;
 
 async function handlePost() {
   try {
-    const supabase = await createClient();
-
-    const {
-      data: { user },
-      error,
-    } = await supabase.auth.getUser();
+    const { supabase, auth } = await preparation(async () => {
+      const supabase = await createClient();
+      return { supabase, auth: await supabase.auth.getUser() };
+    });
+    const { data: { user }, error } = auth;
 
     if (error) {
       return NextResponse.json(
@@ -34,10 +34,10 @@ async function handlePost() {
       );
     }
 
-    const { data, error: plaidError } = await supabase
+    const { data, error: plaidError } = await preparation(() => supabase
       .from("plaid_items")
       .select("id")
-      .eq("user_id", user.id);
+      .eq("user_id", user.id).retry(false));
 
     if (plaidError) {
       return NextResponse.json(
@@ -53,18 +53,11 @@ async function handlePost() {
       );
     }
 
-    const config = new Configuration({
-      basePath: PlaidEnvironments[plaidEnv],
-      baseOptions: {
-        headers: {
-          "PLAID-CLIENT-ID": plaidClientId,
-          "PLAID-SECRET": plaidSecret,
-        },
-      },
-    });
+    const client = createPlaidClient();
 
-    const client = new PlaidApi(config);
-
+    const notAttemptedItems: string[] = [];
+    const unconfirmedItems: string[] = [];
+    const skippedItems: string[] = [];
     let addedCount = 0;
     let modifiedCount = 0;
     let removedCount = 0;
@@ -79,12 +72,13 @@ async function handlePost() {
     const serverSupabase = createServerRoleClient();
 
     for (const plaidItem of data) {
+      if (!canStartItem()) { notAttemptedItems.push(plaidItem.id); continue; }
       try {
-        const { data: secret, error: secretError } = await serverSupabase
+        const { data: secret, error: secretError } = await preparation(() => serverSupabase
           .from("plaid_item_secrets")
           .select("access_token")
           .eq("plaid_item_id", plaidItem.id)
-          .single();
+          .retry(false).single());
 
         if (secretError || !secret?.access_token) {
           throw new Error("Failed to fetch Plaid access token");
@@ -102,6 +96,7 @@ async function handlePost() {
         // if status is busy, skip this item
         if (result.status === "busy") {
           busyItemCount += 1;
+          skippedItems.push(plaidItem.id);
           continue;
         }
 
@@ -124,11 +119,15 @@ async function handlePost() {
             ? syncError.originalError
             : syncError;
         logPlaidError("sync_all", originalError);
+        if (originalError instanceof SyncCommitUnconfirmedError || originalError instanceof AccountCommitUnconfirmedError) {
+          unconfirmedItems.push(plaidItem.id);
+        }
         let error: "SYNC_SUPERSEDED" | "ITEM_LOGIN_REQUIRED" | "SYNC_FAILED" =
           "SYNC_FAILED";
         if (syncError instanceof SyncFailureError) {
           if (syncError.recordingStatus === "skipped") {
             error = "SYNC_SUPERSEDED";
+            skippedItems.push(plaidItem.id);
           } else if (
             syncError.recordingStatus === "recorded" &&
             getPlaidError(originalError)?.error_code === "ITEM_LOGIN_REQUIRED"
@@ -140,11 +139,11 @@ async function handlePost() {
       }
     }
     // Process every Item while preserving non-2xx errors for existing clients.
-    if (failedItems.length > 0) {
+    if (failedItems.length > 0 || notAttemptedItems.length > 0) {
       const failure =
         failedItems.find((item) => item.error === "SYNC_FAILED") ??
         failedItems.find((item) => item.error === "ITEM_LOGIN_REQUIRED") ??
-        failedItems[0];
+        failedItems[0] ?? { plaidItemId: "", error: "SYNC_FAILED" };
       return NextResponse.json(
         {
           success: false,
@@ -165,6 +164,7 @@ async function handlePost() {
           busyItemCount,
           syncedItemCount: syncedCount,
           failedItems,
+          notAttemptedItems, unconfirmedItems, skippedItems,
         },
         { status: failure.error === "SYNC_FAILED" ? 500 : 409 },
       );
@@ -176,6 +176,7 @@ async function handlePost() {
       removedCount,
       busyItemCount,
       syncedItemCount: syncedCount,
+      notAttemptedItems, unconfirmedItems, skippedItems,
     });
   } catch (e) {
     logPlaidError("sync_all", e);
@@ -188,3 +189,5 @@ async function handlePost() {
 }
 
 export const POST = withPlaidErrorBoundary("sync_all", handlePost);
+
+export const maxDuration = 60;

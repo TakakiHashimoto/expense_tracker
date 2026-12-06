@@ -1,4 +1,5 @@
 import "server-only";
+import { admitCommit, CommitAdmissionError } from "./deadline";
 
 import { normalizeCategory } from "@/lib/transactions.helper";
 import { RemovedTransaction, Transaction } from "plaid";
@@ -88,12 +89,14 @@ export async function persistSyncResult({
   const adminClient = createServerRoleClient();
 
   // syncing logic is now operated in one big rpc to maintain atomicity
+  let data;
   let error;
   let status;
+  const commit = admitCommit();
   try {
     // postgrest-js does not retry POST today. Disable retries explicitly:
     // a replay's rejection would not establish that the FIRST call rolled back.
-    ({ error, status } = await adminClient
+    ({ data, error, status } = await commit(() => adminClient
       .rpc("commit_plaid_sync", {
         p_user_id: userId,
         p_item_id: itemUuid,
@@ -104,15 +107,16 @@ export async function persistSyncResult({
         p_modified: normalizedModified,
         p_removed: normalizedRemoved,
       })
-      .retry(false));
+      .retry(false)));
   } catch (cause) {
+    if (cause instanceof CommitAdmissionError) throw cause;
     throw new SyncCommitUnconfirmedError(cause);
   }
 
   if (
     error !== null ||
-    !Number.isInteger(status) ||
-    !(status >= 200 && status < 300)
+    status !== 204 ||
+    data !== null
   ) {
     // PostgreSQL SQLSTATE または PostgREST エラーコード
     logPlaidError("persist_transactions", error);

@@ -1,6 +1,7 @@
 import "server-only";
 
 import { SupabaseClient } from "@supabase/supabase-js";
+import { classifyRows, DatabaseOutcomeUnconfirmedError } from "./rowResponse";
 
 interface RecordItemErrorArgs {
   supabase: SupabaseClient;
@@ -13,7 +14,7 @@ export async function recordItemError({
   userId,
   plaidItemUuid,
 }: RecordItemErrorArgs): Promise<boolean> {
-  const { data, error } = await supabase
+  const response = await supabase
     .from("plaid_items")
     .update({
       last_sync_status: "failed",
@@ -27,12 +28,20 @@ export async function recordItemError({
     .eq("id", plaidItemUuid)
     .neq("status", "revoked")
     .select("id")
-    .maybeSingle();
+    .retry(false);
 
-  if (error) {
+  const outcome = classifyRows(response);
+  if (outcome.kind === "rejected") {
     // The webhook boundary owns sanitized logging.
-    throw new Error("Failed to record Plaid Item error", { cause: error });
+    throw new Error("Failed to record Plaid Item error", { cause: outcome.error });
   }
-
-  return data !== null;
+  if (outcome.kind === "unconfirmed") {
+    throw new DatabaseOutcomeUnconfirmedError("Plaid Item error recording is unconfirmed", outcome.error);
+  }
+  // Confirmed no match: absent or revoked Item.
+  if (outcome.rows.length === 0) return false;
+  if (outcome.rows[0].id !== plaidItemUuid) {
+    throw new DatabaseOutcomeUnconfirmedError("Plaid Item error recording is unconfirmed");
+  }
+  return true;
 }

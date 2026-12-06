@@ -1,8 +1,15 @@
 import "server-only";
+import { providerRequest, DeadlineError, LIMITS, withDefaultDeadline } from "./deadline";
 
 import { PlaidApi, Transaction, RemovedTransaction } from "plaid";
 
-export async function syncTransactions(
+export function syncTransactions(
+  accessToken: string, cursor: string | null, client: PlaidApi,
+) {
+  return withDefaultDeadline(() => fetchPages(accessToken, cursor, client));
+}
+
+async function fetchPages(
   accessToken: string,
   cursor: string | null,
   client: PlaidApi,
@@ -13,13 +20,24 @@ export async function syncTransactions(
   let modified: Transaction[] = [];
   let removed: RemovedTransaction[] = [];
   let hasMore = true;
+  let pages = 0;
+  const cursors = new Set<string>();
+  if (cursor) cursors.add(cursor);
   while (hasMore) {
+    if (pages >= LIMITS.pages) throw new DeadlineError("SYNC_PAGINATION_LIMIT");
+    pages += 1;
     // get transaction data
     const request = cursor
       ? { access_token: accessToken, cursor: cursor }
       : { access_token: accessToken };
-    const response = await client.transactionsSync(request);
+    const response = await providerRequest((options) => client.transactionsSync(request, options));
     const data = response.data;
+    if (typeof data.has_more !== "boolean" || typeof data.next_cursor !== "string" || !data.next_cursor ||
+        !Array.isArray(data.added) || !Array.isArray(data.modified) || !Array.isArray(data.removed) ||
+        (data.has_more && cursors.has(data.next_cursor))) {
+      throw new DeadlineError("SYNC_PAGINATION_LIMIT");
+    }
+    cursors.add(data.next_cursor);
     cursor = data.next_cursor;
 
     added = added.concat(data.added);

@@ -1,5 +1,8 @@
-import { logPlaidError } from "@/features/plaid/server/errors";
+import { preparation, providerRequest, admitCommit, admitExchange, LIMITS } from "@/features/plaid/server/deadline";
+import { createPlaidClient } from "../lib/plaid.helper";
+import { logPlaidError, isConfirmedExchangeRejection } from "@/features/plaid/server/errors";
 import { withPlaidErrorBoundary } from "../lib/error-boundary";
+import { BODY_LIMITS, readJsonObject, requestBodyFailure } from "../lib/requestBody";
 import { fetchPlaidAccounts } from "@/features/plaid/server/accounts";
 import { toPlaidAccountPayload } from "@/features/plaid/server/accountPayload";
 import { isConfirmedCommitRejection } from "@/features/plaid/server/rpcCommitOutcome";
@@ -7,10 +10,9 @@ import { grabUser } from "@/lib/getUser";
 import { createClient } from "@/lib/supabase/server";
 import { createServerRoleClient } from "@/lib/supabase/server-role";
 import { NextRequest, NextResponse } from "next/server";
-import { Configuration, PlaidApi, PlaidEnvironments } from "plaid";
+
 
 const plaidClientId = process.env.PLAID_CLIENT_ID;
-const plaidEnv = process.env.PLAID_ENV || "sandbox";
 const plaidSecret = process.env.PLAID_SECRET;
 
 function unconfirmedInitializationResponse() {
@@ -25,6 +27,10 @@ function unconfirmedInitializationResponse() {
 }
 
 async function handlePost(request: NextRequest) {
+  // "Invoked" = the SDK exchange call was entered. That does not prove a request
+  // reached Plaid, so any later failure stays unconfirmed (never replayed).
+  let exchangeInvoked = false;
+  let exchangeSucceeded = false;
   try {
     if (!plaidClientId || !plaidSecret) {
       return NextResponse.json(
@@ -35,10 +41,15 @@ async function handlePost(request: NextRequest) {
 
     // 1. Authenticate user
 
-    const supabase = await createClient();
-    const user = await grabUser(supabase);
+    const { user } = await preparation(async () => {
+      const supabase = await createClient();
+      const user = await grabUser(supabase);
+      return { user };
+    });
 
-    const { public_token, metadata } = await request.json();
+    const { public_token, metadata } = await readJsonObject(request, BODY_LIMITS.exchange) as {
+      public_token?: unknown; metadata?: { institution?: { name?: unknown; institution_id?: unknown } | null } | null;
+    };
 
     if (typeof public_token !== "string" || public_token.trim() === "") {
       return NextResponse.json(
@@ -49,20 +60,17 @@ async function handlePost(request: NextRequest) {
 
     // 2. Initialize Plaid client
 
-    const config = new Configuration({
-      basePath: PlaidEnvironments[plaidEnv],
-      baseOptions: {
-        headers: {
-          "PLAID-CLIENT-ID": plaidClientId,
-          "PLAID-SECRET": plaidSecret,
-        },
-      },
-    });
-
-    const client = new PlaidApi(config);
+    const client = createPlaidClient();
 
     // 3. Exchange public token
-    const res = await client.itemPublicTokenExchange({ public_token });
+    admitExchange();
+    // Outcome-sensitive: an exchange success or confirmed rejection observed
+    // before the timeout is never replaced by a deadline classification.
+    const res = await providerRequest((options) => {
+      exchangeInvoked = true;
+      return client.itemPublicTokenExchange({ public_token }, options);
+    }, LIMITS.exchange, "observe");
+    exchangeSucceeded = true;
 
     const { access_token, item_id } = res.data;
 
@@ -86,8 +94,9 @@ async function handlePost(request: NextRequest) {
     let error: unknown;
     let status: number;
 
+    const commit = admitCommit();
     try {
-      ({ data, error, status } = await serverSupabase
+      ({ data, error, status } = await commit(() => serverSupabase
         .rpc("initialize_plaid_item", {
           p_user_id: user.id,
           p_plaid_item_id: item_id,
@@ -97,7 +106,7 @@ async function handlePost(request: NextRequest) {
           p_accounts: accountPayload,
           p_snapshot_time: snapshotTime,
         })
-        .retry(false));
+        .retry(false)));
     } catch (cause) {
       logPlaidError("exchange", cause);
 
@@ -108,8 +117,7 @@ async function handlePost(request: NextRequest) {
 
     if (
       error !== null ||
-      !Number.isInteger(status) ||
-      !(status >= 200 && status < 300)
+      status !== 200
     ) {
       logPlaidError("exchange", error);
 
@@ -157,7 +165,13 @@ async function handlePost(request: NextRequest) {
 
     return unconfirmedInitializationResponse();
   } catch (error) {
+    const bodyFailure = requestBodyFailure(error);
+    if (bodyFailure) return bodyFailure;
     logPlaidError("exchange", error);
+    // A returned Plaid validation rejection can confirm exchange failure.
+    // Transport loss and later account/init failure cannot justify replay.
+    const confirmedRejection = !exchangeSucceeded && isConfirmedExchangeRejection(error);
+    if (exchangeInvoked && !confirmedRejection) return unconfirmedInitializationResponse();
 
     return NextResponse.json(
       { error: "Failed to connect bank account" },
@@ -167,3 +181,5 @@ async function handlePost(request: NextRequest) {
 }
 
 export const POST = withPlaidErrorBoundary("exchange", handlePost);
+
+export const maxDuration = 60;

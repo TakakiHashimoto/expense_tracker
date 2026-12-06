@@ -1,4 +1,5 @@
 import "server-only";
+import { admitCommit, CommitAdmissionError } from "./deadline";
 
 import { logPlaidError } from "./errors";
 import { SupabaseClient } from "@supabase/supabase-js";
@@ -34,8 +35,9 @@ export async function persistPlaidAccounts({
   let error: unknown;
   let status: number;
 
+  const commit = admitCommit();
   try {
-    ({ data, error, status } = await supabase
+    ({ data, error, status } = await commit(() => supabase
       .rpc("commit_plaid_accounts", {
         p_user_id: userId,
         p_item_id: plaidItemUuid,
@@ -44,15 +46,15 @@ export async function persistPlaidAccounts({
         p_accounts: accountsToUpsert,
         p_snapshot_time: snapshotTime,
       })
-      .retry(false));
+      .retry(false)));
   } catch (cause) {
+    if (cause instanceof CommitAdmissionError) throw cause;
     throw new AccountCommitUnconfirmedError(cause);
   }
 
   if (
     error !== null ||
-    !Number.isInteger(status) ||
-    !(status >= 200 && status < 300)
+    status !== 200
   ) {
     logPlaidError("persist_accounts", error);
 
