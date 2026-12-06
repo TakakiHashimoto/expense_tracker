@@ -200,8 +200,14 @@ it("the installed SDK never retries default RPC POST after a network exception",
   expect(mocks.fetch).toHaveBeenCalledTimes(1);
 });
 it("explicitly disables retries for the atomic commit request", async () => {
-  const retry = vi.fn().mockResolvedValue({ error: null, status: 204 });
+  const retry = vi.fn().mockResolvedValue({ data: null, error: null, status: 204 });
   mocks.client.mockReturnValue({ rpc: vi.fn().mockReturnValue({ retry }) });
   await persistSyncResult(args);
   expect(retry).toHaveBeenCalledExactlyOnceWith(false);
+});
+
+it.each([[], null, true])("an HTTP 200 representation cannot acknowledge a void RPC (%j)", async (data) => {
+  mocks.fetch.mockResolvedValue(Response.json(data));
+  await expect(persistSyncResult(args)).rejects.toBeInstanceOf(SyncCommitUnconfirmedError);
+  expectOneCommitPost();
 });

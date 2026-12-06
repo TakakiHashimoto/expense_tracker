@@ -1,5 +1,7 @@
+import { preparation, providerRequest } from "@/features/plaid/server/deadline";
 import { logPlaidError } from "@/features/plaid/server/errors";
 import { withPlaidErrorBoundary } from "../lib/error-boundary";
+import { BODY_LIMITS, readJsonObject } from "../lib/requestBody";
 // 1. determine which plaid item user wants to add account to
 // 2. get access_token needed for exchanging link_token
 // 3. hit "/link/token/create " to obtain link_token.
@@ -15,13 +17,16 @@ import { createPlaidClient } from "../lib/plaid.helper";
 import { createServerRoleClient } from "@/lib/supabase/server-role";
 
 async function handlePost(req: NextRequest) {
-  const supabase = await createClient();
-  const user = await grabUser(supabase);
+  const { supabase, user } = await preparation(async () => {
+      const supabase = await createClient();
+      const user = await grabUser(supabase);
+      return { supabase, user };
+    });
 
   // get hold of plaid item id user intends to add account to
-  const { plaidItemUuid } = await req.json();
+  const { plaidItemUuid } = await readJsonObject(req, BODY_LIMITS.id);
 
-  if (!plaidItemUuid) {
+  if (typeof plaidItemUuid !== "string" || plaidItemUuid === "") {
     return NextResponse.json(
       { error: "plaid item is not provided" },
       { status: 400 },
@@ -29,12 +34,12 @@ async function handlePost(req: NextRequest) {
   }
 
   // fetch plaid id
-  const { data: plaidItem, error: plaidError } = await supabase
+  const { data: plaidItem, error: plaidError } = await preparation(() => supabase
     .from("plaid_items")
     .select("id")
     .eq("user_id", user.id)
     .eq("id", plaidItemUuid)
-    .single();
+    .retry(false).single());
 
   if (!plaidItem || plaidError) {
     logPlaidError("add_account", plaidError);
@@ -48,11 +53,11 @@ async function handlePost(req: NextRequest) {
   const serverSupabase = createServerRoleClient();
 
   try {
-    const { data: accessToken, error: secretError } = await serverSupabase
+    const { data: accessToken, error: secretError } = await preparation(() => serverSupabase
       .from("plaid_item_secrets")
       .select("access_token")
       .eq("plaid_item_id", plaidItem.id)
-      .single();
+      .retry(false).single());
 
     if (!accessToken || secretError) {
       logPlaidError("add_account", secretError);
@@ -76,7 +81,7 @@ async function handlePost(req: NextRequest) {
 
     const client = createPlaidClient();
 
-    const linkTokenResponse = client.linkTokenCreate(configs);
+    const linkTokenResponse = providerRequest((options) => client.linkTokenCreate(configs, options));
     return NextResponse.json(
       { ok: true, link_token: (await linkTokenResponse).data.link_token },
       { status: 200 },
@@ -92,3 +97,5 @@ async function handlePost(req: NextRequest) {
 }
 
 export const POST = withPlaidErrorBoundary("add_account", handlePost);
+
+export const maxDuration = 60;

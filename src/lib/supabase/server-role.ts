@@ -1,4 +1,5 @@
 import "server-only";
+import { deadlineFetch } from "@/features/plaid/server/deadline";
 
 import { createClient } from "@supabase/supabase-js";
 
@@ -17,6 +18,7 @@ export function createServerRoleClient() {
     supabaseUrl,
     supabaseServiceRoleKey, // Never expose this to the browser
     {
+      global: { fetch: deadlineFetch },
       auth: {
         persistSession: false, // Recommended for server operations
         autoRefreshToken: false,

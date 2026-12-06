@@ -1,18 +1,31 @@
 import type { Metadata } from "next";
-import { Geist, Geist_Mono, Poppins } from "next/font/google";
+import localFont from "next/font/local";
 import "./globals.css";
 import { Toaster } from "sonner";
 
-const geistSans = Geist({ variable: "--font-geist-sans", subsets: ["latin"] });
-
-const geistMono = Geist_Mono({
-  variable: "--font-geist-mono",
-  subsets: ["latin"],
+// Self-hosted, unmodified google/fonts files (SIL OFL 1.1, licence beside each file).
+// Provenance and SHA-256: src/app/fonts/README.md
+const geistSans = localFont({
+  src: "./fonts/geist/Geist-Variable.ttf",
+  weight: "100 900",
+  style: "normal",
+  variable: "--font-geist-sans",
 });
 
-const poppins = Poppins({
-  subsets: ["latin"],
-  weight: ["400", "500", "600", "700"],
+const geistMono = localFont({
+  src: "./fonts/geist-mono/GeistMono-Variable.ttf",
+  weight: "100 900",
+  style: "normal",
+  variable: "--font-geist-mono",
+});
+
+const poppins = localFont({
+  src: [
+    { path: "./fonts/poppins/Poppins-Regular.ttf", weight: "400", style: "normal" },
+    { path: "./fonts/poppins/Poppins-Medium.ttf", weight: "500", style: "normal" },
+    { path: "./fonts/poppins/Poppins-SemiBold.ttf", weight: "600", style: "normal" },
+    { path: "./fonts/poppins/Poppins-Bold.ttf", weight: "700", style: "normal" },
+  ],
   variable: "--font-poppins",
 });
 

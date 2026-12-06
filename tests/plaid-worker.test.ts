@@ -17,7 +17,8 @@ const mocks = vi.hoisted(() => ({
   record: vi.fn(),
   release: vi.fn(),
 }));
-vi.mock("@/features/plaid/server/syncLease", () => ({
+vi.mock("@/features/plaid/server/syncLease", async (importOriginal) => ({
+  ...(await importOriginal<object>()),
   aquireSyncLease: mocks.acquire,
 }));
 vi.mock("@/features/plaid/server/sync", () => ({
@@ -99,12 +100,22 @@ it("does nothing after a busy lease", async () => {
   for (const fn of [mocks.sync, mocks.record, mocks.release])
     expect(fn).not.toHaveBeenCalled();
 });
-it("preserves a pre-acquisition failure without recording or releasing", async () => {
+it("preserves an ambiguous acquisition failure and conditionally releases only its attempted token", async () => {
   const error = sensitiveError();
   mocks.acquire.mockRejectedValue(error);
   await expect(syncPlaidItem(args)).rejects.toBe(error);
   expect(mocks.record).not.toHaveBeenCalled();
+  expect(mocks.release).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({
+    token: mocks.acquire.mock.calls[0][0].token, userId: "user", plaidItemUuid: "item",
+  }));
+});
+it("M4 a confirmed PostgREST acquisition rejection wrote nothing and needs no conditional release", async () => {
+  const { LeaseAcquisitionRejectedError } = await import("@/features/plaid/server/syncLease");
+  const error = new LeaseAcquisitionRejectedError({ code: "42501" });
+  mocks.acquire.mockRejectedValue(error);
+  await expect(syncPlaidItem(args)).rejects.toBe(error);
   expect(mocks.release).not.toHaveBeenCalled();
+  expect(mocks.record).not.toHaveBeenCalled();
 });
 it.each([true, false, "error"])(
   "propagates recording outcome %s and original error",
@@ -438,7 +449,7 @@ describe("Item state recovery", () => {
     expect(mocks.release).not.toHaveBeenCalled();
     resolveItem(healthy);
     await expect(pending).resolves.toEqual({ status: "synced", addedCount: 0, modifiedCount: 0, removedCount: 0 });
-    expect(mocks.itemGet).toHaveBeenCalledExactlyOnceWith({ access_token: args.accessToken });
+    expect(mocks.itemGet).toHaveBeenCalledExactlyOnceWith({ access_token: args.accessToken }, { signal: expect.any(AbortSignal), timeout: expect.any(Number) });
     for (const fn of [mocks.fetch, mocks.sync]) {
       expect(mocks.itemGet.mock.invocationCallOrder[0]).toBeLessThan(fn.mock.invocationCallOrder[0]);
     }

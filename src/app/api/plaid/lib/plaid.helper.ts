@@ -1,6 +1,7 @@
 import "server-only";
 
 import { Configuration, PlaidApi, PlaidEnvironments } from "plaid";
+import { LIMITS } from "@/features/plaid/server/deadline";
 export { getPlaidError } from "@/features/plaid/server/errors";
 
 export function createPlaidClient() {
@@ -14,6 +15,7 @@ export function createPlaidClient() {
   const config = new Configuration({
     basePath: PlaidEnvironments[plaidEnv],
     baseOptions: {
+      timeout: LIMITS.fallback,
       headers: {
         "PLAID-CLIENT-ID": plaidClientId,
         "PLAID-SECRET": plaidSecret,

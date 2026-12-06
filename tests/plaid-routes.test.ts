@@ -60,7 +60,7 @@ import { POST as repair } from "@/app/api/plaid/update-link-token/route";
 import { POST as webhook } from "@/app/api/plaid/webhook/route";
 
 const item = {
-  id: "item-uuid",
+  id: "00000000-0000-4000-8000-0000000000a1",
   user_id: "user-uuid",
   plaid_item_id: "provider-item",
   transactions_cursor: null,
@@ -100,18 +100,19 @@ function database(owned = true, items = [item]) {
             ? item
             : null;
       const chain = {
+        retry: vi.fn(() => chain),
         select: vi.fn(() => chain),
         eq: vi.fn(() => chain),
         neq: vi.fn(() => chain),
         insert: vi.fn(() => chain),
         update: vi.fn(() => chain),
         delete: vi.fn(() => chain),
-        single: vi.fn().mockResolvedValue({ data, error: null }),
-        maybeSingle: vi.fn().mockResolvedValue({ data, error: null }),
+        single: vi.fn().mockResolvedValue({ data, error: null, status: 200 }),
+        maybeSingle: vi.fn().mockResolvedValue({ data, error: null, status: 200 }),
+        // PostgREST array representation (GET or mutation with select()).
+        response: { data: owned ? items : [], error: null, status: 200 } as unknown,
         then: (resolve: (value: unknown) => unknown) =>
-          Promise.resolve({ data: owned ? items : [], error: null }).then(
-            resolve,
-          ),
+          Promise.resolve(chain.response).then(resolve),
       };
       return chain;
     }),
@@ -217,7 +218,7 @@ afterEach(() => {
   vi.mocked(console.error).mockRestore();
 });
 
-describe.each(cases)("$name route", ({ run, failure }) => {
+describe.each(cases)("$name route", ({ name, run, failure }) => {
   it("preserves a successful response with fixtures", async () => {
     const response = await run();
     expect(response.status).toBe(200);
@@ -228,7 +229,7 @@ describe.each(cases)("$name route", ({ run, failure }) => {
   it("contains sensitive provider failures in logs and responses", async () => {
     failure.mockRejectedValue(sensitiveError());
     const response = await run();
-    expect(response.status).toBe(500);
+    expect(response.status).toBe(name === "exchange" ? 503 : 500);
     expect(console.error).toHaveBeenCalled();
     const output =
       JSON.stringify(vi.mocked(console.error).mock.calls) +
@@ -511,7 +512,7 @@ it("exchange does not initialize records when account fetch fails", async () => 
     request({ public_token: "fixture-public-token" }),
   );
 
-  expect(response.status).toBe(500);
+  expect(response.status).toBe(503);
   expect(mocks.createServerRoleClient).not.toHaveBeenCalled();
 });
 
@@ -782,7 +783,8 @@ it("returns a retryable error when an Item event write is unconfirmed", async ()
 it("verifies the raw body before handling an Item error", async () => {
   mocks.verifyPlaidWebhook.mockResolvedValue(false);
   const req = itemErrorRequest();
-  const rawBody = await req.clone().text();
+  // The exact received bytes are verified (no decoding/normalization first).
+  const rawBody = new Uint8Array(await req.clone().arrayBuffer());
   expect((await webhook(req)).status).toBe(401);
   expect(mocks.verifyPlaidWebhook).toHaveBeenCalledWith({
     rawBody,
@@ -913,28 +915,32 @@ it("keeps account commit uncertainty distinct from transaction uncertainty", asy
 
 it.each([
   {
+    // PostgREST answers PGRST000 (no database connection) with HTTP 503:
+    // an unconfirmed lookup is retryable and never acknowledged.
     name: "database lookup failure",
     data: null,
-    error: { code: "PGRST000" },
-    expectedStatus: 500,
+    error: { code: "PGRST000", message: "synthetic", details: null, hint: null },
+    status: 503,
+    expectedStatus: 503,
   },
-  { name: "unknown Item", data: null, error: null, expectedStatus: 200 },
+  { name: "unknown Item", data: [], error: null, status: 200, expectedStatus: 200 },
   {
     name: "revoked Item",
-    data: { ...item, status: "revoked" },
+    data: [{ ...item, status: "revoked" }],
     error: null,
+    status: 200,
     expectedStatus: 200,
   },
 ])(
   "webhook handles $name without starting synchronization",
-  async ({ data, error, expectedStatus }) => {
+  async ({ data, error, status, expectedStatus }) => {
     const db = database();
     const originalFrom = db.from.getMockImplementation()!;
 
     db.from.mockImplementationOnce((table: string) => {
       const chain = originalFrom(table);
 
-      chain.maybeSingle.mockResolvedValue({ data, error });
+      chain.response = { data, error, status };
 
       return chain;
     });
@@ -991,10 +997,11 @@ it.each([true, false])(
     db.from.mockImplementationOnce((table: string) => {
       const chain = originalFrom(table);
 
-      chain.maybeSingle.mockResolvedValue({
-        data: affected ? { id: item.id } : null,
+      chain.response = {
+        data: affected ? [{ id: item.id }] : [],
         error: null,
-      });
+        status: 200,
+      };
 
       return chain;
     });
@@ -1048,10 +1055,11 @@ it.each([true, false])(
     db.from.mockImplementationOnce((table: string) => {
       const chain = originalFrom(table);
 
-      chain.maybeSingle.mockResolvedValue({
-        data: { ...item, status: "error" },
+      chain.response = {
+        data: [{ ...item, status: "error" }],
         error: null,
-      });
+        status: 200,
+      };
 
       return chain;
     });
@@ -1059,10 +1067,11 @@ it.each([true, false])(
     db.from.mockImplementationOnce((table: string) => {
       const chain = originalFrom(table);
 
-      chain.maybeSingle.mockResolvedValue({
-        data: affected ? { id: item.id } : null,
+      chain.response = {
+        data: affected ? [{ id: item.id }] : [],
         error: null,
-      });
+        status: 200,
+      };
 
       return chain;
     });
@@ -1138,6 +1147,7 @@ it("R03 sync-all continues after login_required and counts only successful Items
     success: false, error: "ITEM_LOGIN_REQUIRED", message: "Your bank connection needs to be updated.", plaidItemId: item.id,
     addedCount: 7, modifiedCount: 3, removedCount: 2, busyItemCount: 0, syncedItemCount: 1,
     failedItems: [{ plaidItemId: item.id, error: "ITEM_LOGIN_REQUIRED" }],
+    notAttemptedItems: [], unconfirmedItems: [], skippedItems: [],
   });
   expect(mocks.syncPlaidItem.mock.calls.map(([arg]) => arg.plaidItemUuid)).toEqual([item.id, "second"]);
   expect(mocks.recordSyncFailure).not.toHaveBeenCalled();
@@ -1156,6 +1166,7 @@ it.each(["failed", "skipped"] as const)("R03 recovery keeps sync-all priority ve
     message: recordingStatus === "failed" ? "Some bank connections could not be synchronized. Please retry." : "Your bank connection needs to be updated.",
     ...(recordingStatus === "failed" ? {} : { plaidItemId: item.id }),
     addedCount: 2, modifiedCount: 1, removedCount: 0, busyItemCount: 0, syncedItemCount: 1,
+    notAttemptedItems: [], unconfirmedItems: [], skippedItems: recordingStatus === "skipped" ? ["second"] : [],
     failedItems: [
       { plaidItemId: item.id, error: "ITEM_LOGIN_REQUIRED" },
       { plaidItemId: "second", error: recordingStatus === "failed" ? "SYNC_FAILED" : "SYNC_SUPERSEDED" },
@@ -1201,7 +1212,7 @@ it.each(["active", "error"])("R06 update-link still works for an owned %s Item",
   expect(mocks.linkTokenCreate).toHaveBeenCalledExactlyOnceWith({
     user: { client_user_id: item.user_id }, client_name: "Takaki's Expense Tracker",
     country_codes: ["CA"], language: "en", access_token: sentinels[0],
-  });
+  }, { signal: expect.any(AbortSignal), timeout: expect.any(Number) });
   expect(admin.from.mock.calls).toEqual([["plaid_item_secrets"]]);
   expect(admin.from.mock.results[0].value.eq).toHaveBeenCalledExactlyOnceWith("plaid_item_id", item.id);
   expect(db.from.mock.results[0].value.eq.mock.calls).toEqual([["user_id", item.user_id], ["id", item.id]]);
@@ -1214,7 +1225,8 @@ it.each(["ERROR", "USER_PERMISSION_REVOKED", "LOGIN_REPAIRED"])("R07 webhook %s 
   db.from.mockImplementationOnce((table: string) => from(table));
   db.from.mockImplementationOnce((table: string) => {
     const chain = from(table);
-    chain.maybeSingle.mockResolvedValue({ data: null, error: { code: "42501", message: sentinels.join(" ") } });
+    // A complete PostgREST rejection (42501 -> 403): confirmed failure, 500.
+    chain.response = { data: null, error: { code: "42501", message: sentinels.join(" "), details: null, hint: null }, status: 403 };
     return chain;
   });
   // Exercise the actual Item error writer as well as the route for ERROR.
@@ -1244,7 +1256,7 @@ it.each([
   const from = db.from.getMockImplementation()!;
   db.from.mockImplementationOnce((table: string) => {
     const chain = from(table);
-    chain.maybeSingle.mockResolvedValue({ data: revoked ? { ...item, status: "revoked" } : null, error: null });
+    chain.response = { data: revoked ? [{ ...item, status: "revoked" }] : [], error: null, status: 200 };
     return chain;
   });
   mocks.createServerRoleClient.mockReturnValue(db);
@@ -1256,4 +1268,71 @@ it.each([
   expect(mocks.recordItemError).not.toHaveBeenCalled();
   expect(mocks.recordSyncFailure).not.toHaveBeenCalled();
   expect(mocks.syncPlaidItem).not.toHaveBeenCalled();
+});
+
+it("D33/D34 sync-all reports unattempted Items when route reserves no longer fit", async () => {
+  vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "performance"] });
+  try {
+    mocks.createClient.mockResolvedValue(database(true, [item, { ...item, id: "second" }, { ...item, id: "third" }]));
+    mocks.syncPlaidItem.mockImplementationOnce(async () => {
+      vi.advanceTimersByTime(42_000);
+      return { status: "synced", addedCount: 2, modifiedCount: 0, removedCount: 0 };
+    });
+    const response = await syncAll();
+    expect(response.status).toBe(500);
+    expect(await response.json()).toMatchObject({ success: false, addedCount: 2, syncedItemCount: 1, notAttemptedItems: ["second", "third"] });
+    expect(mocks.syncPlaidItem).toHaveBeenCalledOnce();
+    expect(mocks.createServerRoleClient.mock.results[0].value.from).toHaveBeenCalledOnce();
+  } finally { vi.useRealTimers(); }
+});
+it("D32 sync-all can continue after an Item timeout while the parent has capacity", async () => {
+  const { DeadlineError } = await import("@/features/plaid/server/deadline");
+  mocks.createClient.mockResolvedValue(database(true, [item, { ...item, id: "second" }]));
+  mocks.syncPlaidItem.mockRejectedValueOnce(new SyncFailureError(new DeadlineError("PROVIDER_TIMEOUT"), "recorded"))
+    .mockResolvedValueOnce({ status: "synced", addedCount: 3, modifiedCount: 0, removedCount: 0 });
+  const response = await syncAll();
+  expect(await response.json()).toMatchObject({ syncedItemCount: 1, addedCount: 3, notAttemptedItems: [], failedItems: [{ plaidItemId: item.id, error: "SYNC_FAILED" }] });
+  expect(mocks.syncPlaidItem).toHaveBeenCalledTimes(2);
+});
+it("D20 sync-all lists ambiguous commits separately from unattempted Items", async () => {
+  mocks.syncPlaidItem.mockRejectedValueOnce(new SyncFailureError(new SyncCommitUnconfirmedError(new Error("synthetic")), "failed"));
+  const response = await syncAll();
+  expect(await response.json()).toMatchObject({ syncedItemCount: 0, unconfirmedItems: [item.id], notAttemptedItems: [] });
+});
+it.each(["PROVIDER_TIMEOUT", "SYNC_DEADLINE_EXCEEDED"] as const)("D37/D40 webhook %s requests redelivery instead of acknowledging", async (code) => {
+  const { DeadlineError } = await import("@/features/plaid/server/deadline");
+  mocks.syncPlaidItem.mockRejectedValueOnce(new SyncFailureError(new DeadlineError(code), "recorded"));
+  const response = await webhook(webhookRequest());
+  expect(response.status).toBe(503); expect(response.headers.get("retry-after")).toBe("30");
+  expect(await response.json()).toMatchObject({ ok: false, retry: true, reason: code });
+});
+it("D36/D40 verification-key unavailability is retryable and never processes an unverified event", async () => {
+  const { WebhookVerificationUnavailable, DeadlineError } = await import("@/features/plaid/server/deadline");
+  mocks.verifyPlaidWebhook.mockRejectedValueOnce(new WebhookVerificationUnavailable(new DeadlineError("PROVIDER_TIMEOUT")));
+  const response = await webhook(webhookRequest());
+  expect(response.status).toBe(503); expect(response.headers.get("retry-after")).toBe("30");
+  expect(mocks.createServerRoleClient).not.toHaveBeenCalled(); expect(mocks.syncPlaidItem).not.toHaveBeenCalled();
+});
+it("D41 exchange preparation expiry rejects before dispatch and is not an unknown provider outcome", async () => {
+  vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "performance"] });
+  try {
+    mocks.grabUser.mockImplementationOnce(async () => { vi.advanceTimersByTime(4500); return { id: item.user_id }; });
+    const response = await exchange(request({ public_token: "synthetic" }));
+    expect(response.status).toBe(500); expect(await response.json()).not.toHaveProperty("code", "CONNECTION_OUTCOME_UNCONFIRMED");
+    expect(mocks.itemPublicTokenExchange).not.toHaveBeenCalled();
+  } finally { vi.useRealTimers(); }
+});
+it("D42 complete Plaid validation rejection stays a confirmed exchange failure", async () => {
+  const error = sensitiveError("INVALID_PUBLIC_TOKEN"); error.response.status = 400;
+  mocks.itemPublicTokenExchange.mockRejectedValueOnce(error);
+  const response = await exchange(request({ public_token: "synthetic" }));
+  expect(response.status).toBe(500); expect(await response.json()).not.toHaveProperty("code", "CONNECTION_OUTCOME_UNCONFIRMED");
+  expect(mocks.accountsGet).not.toHaveBeenCalled(); expect(mocks.itemPublicTokenExchange).toHaveBeenCalledOnce();
+});
+it.each(["exchange", "accounts"])("D43/D44/D45 %s timeout returns unconfirmed without replay", async (stage) => {
+  const { DeadlineError } = await import("@/features/plaid/server/deadline");
+  (stage === "exchange" ? mocks.itemPublicTokenExchange : mocks.accountsGet).mockRejectedValueOnce(new DeadlineError("PROVIDER_TIMEOUT"));
+  const response = await exchange(request({ public_token: "synthetic" }));
+  expect(response.status).toBe(503); expect(await response.json()).toHaveProperty("code", "CONNECTION_OUTCOME_UNCONFIRMED");
+  expect(mocks.itemPublicTokenExchange).toHaveBeenCalledOnce(); expect(mocks.createServerRoleClient).not.toHaveBeenCalled();
 });
