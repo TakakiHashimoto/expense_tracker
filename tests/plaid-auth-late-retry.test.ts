@@ -87,7 +87,11 @@ it("A1 after the proxy's 503, SDK retries keep invoking the custom fetch but not
   const respondedAt = performance.now();
   phase = "restored"; // Auth is available again immediately after the proxy's response.
   expect(response.status).toBe(503);
-  expect(await response.json()).toEqual({ error: "Bank authentication temporarily unavailable" });
+  // F2.4.6: legacy error kept; the shared contract fields are additive.
+  expect(await response.json()).toEqual({
+    error: "Bank authentication temporarily unavailable", code: "AUTH_UNAVAILABLE",
+    message: "Authentication is temporarily unavailable.", action: "retry", outcome: "not_applied",
+  });
   expect(response.headers.get("set-cookie")).toBeNull();
   expect(respondedAt - t0).toBeGreaterThanOrEqual(3_990);
   expect(respondedAt - t0).toBeLessThan(4_600);

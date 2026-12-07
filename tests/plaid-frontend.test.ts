@@ -103,7 +103,8 @@ describe("Connection outcome UI", () => {
   });
   it("syncs only after confirmed initialization", async () => {
     render("connect");
-    request.mockResolvedValueOnce(response(200, { plaid_item_uuid: "synthetic-item" }))
+    // F2.5: a created connection must carry a valid Item UUID (else unconfirmed).
+    request.mockResolvedValueOnce(response(200, { plaid_item_uuid: "00000000-0000-4000-8000-0000000000aa" }))
       .mockResolvedValueOnce(response(200, {}));
     await completeLink();
     expect(request).toHaveBeenCalledTimes(2);
@@ -114,7 +115,7 @@ describe("Connection outcome UI", () => {
 
 describe("Account refresh outcome UI", () => {
   const cases = [
-    [409, { error: "SYNC_BUSY", accountRefreshSucceeded: false, accountRefreshStatus: "not_completed", transactionSyncStatus: "busy" }, "sync is already in progress", false],
+    [409, { error: "SYNC_BUSY", accountRefreshSucceeded: false, accountRefreshStatus: "not_completed", transactionSyncStatus: "busy" }, "another sync may already be in progress", false],
     [409, { error: "SYNC_SUPERSEDED", accountRefreshSucceeded: false, accountRefreshStatus: "not_completed" }, "sync was superseded", false],
     [409, { error: "SYNC_SUPERSEDED", accountRefreshSucceeded: true, accountRefreshStatus: "succeeded" }, "Accounts were updated.", true],
     [500, { accountRefreshSucceeded: false, accountRefreshStatus: "not_completed" }, "Accounts could not be refreshed", false],

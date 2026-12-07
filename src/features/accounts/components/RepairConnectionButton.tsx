@@ -5,128 +5,129 @@
 
 "use client";
 import { Wrench } from "lucide-react";
+import Link from "next/link";
 import { useRouter } from "next/navigation";
-import { useState } from "react";
+import { useRef, useState } from "react";
 import { usePlaidLink } from "react-plaid-link";
 import { toast } from "sonner";
+import { isUuid, jsonPost, readLinkToken, requestPlaid } from "@/features/plaid/client/response";
+import { LOGIN_PATH, presentItemSync, presentLinkTokenFailure } from "@/features/plaid/client/presentation";
 
 type Props = { repairPlaidItemId: string };
 
-type SyncStatus = "idle" | "creating_token" | "syncing" | "error" | "ready";
+/** "revoked": no update-mode session can repair the Item, so no new token is offered. */
+type RepairState =
+  | { kind: "idle" }
+  | { kind: "creating_token" }
+  | { kind: "ready"; token: string }
+  | { kind: "syncing" }
+  | { kind: "error"; message: string; recovery: "sign_in" | "fresh_token" | "check_status" };
 
 function RepairConnectionButton({ repairPlaidItemId }: Props) {
-  const [updateLinkToken, setUpdateLinkToken] = useState<string | null>(null);
-  const [status, setStatus] = useState<SyncStatus>("idle");
+  const [state, setState] = useState<RepairState>({ kind: "idle" });
+  const inFlight = useRef(false);
 
   const router = useRouter();
 
   async function createUpdateToken() {
+    // Only this component's own validated Item is ever a repair target.
+    if (!isUuid(repairPlaidItemId)) {
+      setState({ kind: "error", message: "This bank connection cannot be identified. Reload the page.", recovery: "check_status" });
+      return;
+    }
+    if (inFlight.current) return;
+    inFlight.current = true;
     try {
-      if (!repairPlaidItemId) {
-        throw new Error("Missing Plaid item id for repair");
+      setState({ kind: "creating_token" });
+      const result = readLinkToken(await requestPlaid("/api/plaid/update-link-token", jsonPost({ plaid_item_uuid: repairPlaidItemId })));
+      if (result.kind === "token") {
+        setState({ kind: "ready", token: result.token });
+        return;
       }
-      setStatus("creating_token");
-      const res = await fetch("/api/plaid/update-link-token", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ plaid_item_uuid: repairPlaidItemId }),
-      });
-
-      const data = await res.json();
-
-      if (!res.ok) {
-        throw new Error(data.error ?? "Failed to create update link token");
-      }
-
-      if (!data.link_token) {
-        throw new Error("Update link token was not returned");
-      }
-
-      setUpdateLinkToken(data.link_token);
-
-      setStatus("ready");
-    } catch (e) {
-      console.error("Failed to create update link token", e);
-      setStatus("error");
-      toast.error(
-        e instanceof Error ? e.message : "Failed to prepare bank update",
-      );
+      const failure = presentLinkTokenFailure(result.failure, "Failed to prepare bank update");
+      setState({ kind: "error", ...failure });
+      toast.error(failure.message);
+    } finally {
+      inFlight.current = false;
     }
   }
 
   async function syncRepairedItem() {
-    setStatus("syncing");
-
-    const response = await fetch("/api/plaid/sync-transactions", {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ plaid_item_uuid: repairPlaidItemId }),
-    });
-
-    const data = await response.json();
-
-    if (!response.ok) {
-      throw new Error(data.message ?? data.error ?? "Failed to sync bank");
+    setState({ kind: "syncing" });
+    const result = presentItemSync(await requestPlaid("/api/plaid/sync-transactions", jsonPost({ plaid_item_uuid: repairPlaidItemId })));
+    // Refresh whenever persistence is confirmed, and after a login requirement
+    // so the page reflects the Item's recorded status.
+    if (result.synced || result.persisted || result.recovery === "repair") router.refresh();
+    if (result.synced) {
+      toast.success("Bank connection updated");
+      setState({ kind: "idle" });
+      return;
     }
-
-    toast.success("Bank connection updated");
-    router.refresh();
+    const message = `Connection updated, but synchronization did not complete. ${result.message}`;
+    toast.error(message);
+    setState({ kind: "error", message, recovery: result.recovery === "sign_in" ? "sign_in" : result.uncertain ? "check_status" : "fresh_token" });
   }
 
   const { open, ready } = usePlaidLink({
-    token: updateLinkToken,
+    token: state.kind === "ready" ? state.token : null,
     onSuccess: async () => {
-      try {
-        toast.info("Connection updated. Synchronizing...");
-        await syncRepairedItem();
-      } catch (e) {
-        setStatus("error");
-        toast.error(
-          e instanceof Error
-            ? e.message
-            : "Connection updated, but synchronization failed",
-        );
-      }
+      toast.info("Connection updated. Synchronizing...");
+      await syncRepairedItem();
     },
     onExit: () => {
-      setStatus("idle");
-      setUpdateLinkToken(null);
+      setState({ kind: "idle" });
     },
   });
 
   function handleRepairClick() {
-    // if update-link is not ready
-    if (status !== "ready") {
-      createUpdateToken();
+    if (state.kind === "ready") {
+      if (!ready) {
+        toast.info("Plaid Link is still loading");
+        return;
+      }
+      open();
       return;
     }
-
-    if (!updateLinkToken || !ready) {
-      toast.info("Plaid Link is still loading");
-      return;
-    }
-
-    open();
+    if (state.kind === "error" && state.recovery !== "fresh_token") return;
+    void createUpdateToken();
   }
+
+  const blocked = state.kind === "creating_token" || state.kind === "syncing" ||
+    (state.kind === "error" && state.recovery !== "fresh_token");
 
   return (
     <div className="flex min-w-64 flex-col items-start gap-2">
       <button
         type="button"
         onClick={handleRepairClick}
-        disabled={status === "creating_token" || status === "syncing"}
+        disabled={blocked}
         className="btn-primary"
       >
         <Wrench className="h-4 w-4" />
 
-        {status === "creating_token"
+        {state.kind === "creating_token"
           ? "Preparing update"
-          : status === "ready"
+          : state.kind === "ready"
             ? "Open bank update"
-            : status === "syncing"
+            : state.kind === "syncing"
               ? "Synchronizing"
               : "Update bank connection"}
       </button>
+      {state.kind === "error" && (
+        <div className="text-sm text-tertiary" role="status">
+          <p>{state.message}</p>
+          {state.recovery === "sign_in" && (
+            <Link href={LOGIN_PATH} className="underline">
+              Sign in
+            </Link>
+          )}
+          {state.recovery === "check_status" && (
+            <button type="button" className="underline" onClick={() => { setState({ kind: "idle" }); router.refresh(); }}>
+              Refresh connection status
+            </button>
+          )}
+        </div>
+      )}
     </div>
   );
 }

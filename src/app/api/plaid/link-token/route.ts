@@ -1,14 +1,15 @@
-import { preparation, providerRequest } from "@/features/plaid/server/deadline";
+import {
+  DeadlineError,
+  providerRequest,
+} from "@/features/plaid/server/deadline";
 import { createPlaidClient } from "../lib/plaid.helper";
 import { logPlaidError } from "@/features/plaid/server/errors";
 import { withPlaidErrorBoundary } from "../lib/error-boundary";
-import {
-  CountryCode,
-  Products,
-} from "plaid";
-import { createClient } from "@/lib/supabase/server";
+import { CountryCode, Products } from "plaid";
 import { NextResponse } from "next/server";
-import { grabUser } from "@/lib/getUser";
+import { ApiAuthError, requireApiUser } from "@/lib/auth/requireApiUser";
+import { errorResponse } from "../lib/errorResponse";
+import { unstable_rethrow } from "next/navigation";
 
 const plaidClientId = process.env.PLAID_CLIENT_ID;
 const plaidSecret = process.env.PLAID_SECRET;
@@ -17,16 +18,12 @@ const appBaseUrl = process.env.APP_BASE_URL;
 
 async function handlePost() {
   try {
-    const { user } = await preparation(async () => {
-      const supabase = await createClient();
-      const user = await grabUser(supabase);
-      return { user };
-    });
+    const { user } = await requireApiUser();
 
     if (!plaidClientId || !plaidSecret || !appBaseUrl) {
-      return NextResponse.json(
+      return errorResponse(
+        { code: "INTERNAL_ERROR", action: "none", outcome: "not_applied" },
         { error: "Missing Plaid Credentials" },
-        { status: 500 },
       );
     }
     const client = createPlaidClient();
@@ -45,17 +42,34 @@ async function handlePost() {
 
     // actually requesting to plaid api to get link token
 
-    const res = await providerRequest((options) => client.linkTokenCreate(linkTokenRequest, options));
-    return NextResponse.json({ link_token: res.data.link_token });
-  } catch (e) {
-    logPlaidError("link_token", e);
-    return NextResponse.json(
-      { error: { message: "Failed to create link token" }, success: false },
-      { status: 500 },
+    const res = await providerRequest((options) =>
+      client.linkTokenCreate(linkTokenRequest, options),
     );
+    return NextResponse.json({ link_token: res.data.link_token });
+  } catch (error) {
+    unstable_rethrow(error);
+    const legacy = {
+      error: { message: "Failed to create link token" },
+      success: false as const,
+    };
+
+    // 1. Authentication failure.
+    if (error instanceof ApiAuthError) {
+      logPlaidError("authenticate", error.cause);
+      return errorResponse(error.failure, legacy);
+    }
+    logPlaidError("link_token", error);
+    // 2. Provider timeout.
+    if (error instanceof DeadlineError && error.code === "PROVIDER_TIMEOUT") {
+      return errorResponse(
+        { code: "PROVIDER_TIMEOUT", action: "retry", outcome: "unknown" },
+        legacy,
+      );
+    }
+    // 3. Unexpected failure.
+    return errorResponse({ code: "INTERNAL_ERROR", action: "none" }, legacy);
   }
 }
 
 export const POST = withPlaidErrorBoundary("link_token", handlePost);
-
 export const maxDuration = 60;

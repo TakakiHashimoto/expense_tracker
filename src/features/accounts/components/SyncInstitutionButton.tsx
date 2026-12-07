@@ -3,46 +3,36 @@
 "use client";
 import { RefreshCw } from "lucide-react";
 import { useRouter } from "next/navigation";
-import { useState } from "react";
+import { useRef, useState } from "react";
 import { toast } from "sonner";
+import { jsonPost, requestPlaid } from "@/features/plaid/client/response";
+import { presentItemSync } from "@/features/plaid/client/presentation";
 
 type Props = { plaidItemId: string };
 
 function SyncInstitutionButton({ plaidItemId }: Props) {
   const [isSyncing, setIsSyncing] = useState<boolean>(false);
+  // Blocks a second click before React re-renders the disabled button.
+  const inFlight = useRef(false);
   const router = useRouter();
 
   async function syncTransactions() {
+    if (inFlight.current) return;
+    inFlight.current = true;
+    setIsSyncing(true);
     try {
-      setIsSyncing(true);
-      const res = await fetch(`/api/plaid/sync-transactions`, {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ plaid_item_uuid: plaidItemId }),
-      });
-
-      const data = await res.json();
-
-      if (!res.ok) {
-        if (data.error === "ITEM_LOGIN_REQUIRED") {
-          toast.warning("Your bank connection needs to be updated.");
-          router.refresh();
-          return;
-        }
-
-        throw new Error(data.error ?? "Failed to synchronize bank");
-      }
-
-      toast.success(
-        `Synced ${data.addedCount} new and ${data.modifiedCount} updated transactions`,
+      const result = presentItemSync(
+        await requestPlaid("/api/plaid/sync-transactions", jsonPost({ plaid_item_uuid: plaidItemId })),
       );
-
-      router.refresh();
-    } catch (e) {
-      toast.error(
-        e instanceof Error ? e.message : "Failed to synchronize bank",
-      );
+      // Confirmed persistence (also on a non-2xx), or a recorded login
+      // requirement that the page shows as its repair control.
+      if (result.synced || result.persisted || result.recovery === "repair") router.refresh();
+      if (result.synced) toast.success(result.message);
+      else if (result.recovery === "repair") toast.warning(result.message);
+      else if (result.uncertain || result.persisted) toast.info(result.message);
+      else toast.error(result.message);
     } finally {
+      inFlight.current = false;
       setIsSyncing(false);
     }
   }

@@ -240,7 +240,9 @@ const gateway = http.createServer(async (req: IncomingMessage, res: ServerRespon
     if (action?.kind === "delayResponse") await sleep(action.ms);
     if (res.destroyed || res.writableEnded) { e.delivered = "client-gone-before-response"; return; }
     const out: Record<string, string> = {};
-    upstream.headers.forEach((v, k) => { if (["content-type", "content-range", "preference-applied", "location"].includes(k)) out[k] = v; });
+    // x-supabase-api-version (F2.6): the request header is forwarded, so GoTrue answers in the 2024-01-01 error format; auth-js reads
+    // that body's `code` only when the response carries this header, as the hosted gateway passes it. Without it a 403 bad_jwt loses its code.
+    upstream.headers.forEach((v, k) => { if (["content-type", "content-range", "preference-applied", "location", "x-supabase-api-version"].includes(k)) out[k] = v; });
     res.writeHead(upstream.status, out); res.end(body); e.delivered = action?.kind === "delayResponse" ? "fault:delayResponse then delivered" : "delivered"; e.completedAtMs = now();
   } catch {
     e.delivered = upstreamAbort.signal.aborted ? "client-gone-upstream-aborted" : "upstream-transport-error"; e.completedAtMs = now();
@@ -614,6 +616,10 @@ afterAll(async () => {
     warmup, timings, attributionSummary, responseScan, cases: out, orphans }, null, 2), { mode: 0o600 });
 });
 
+// F2 HTTP Error Contract: the structured fields every classified error carries (errorResponse.ts).
+const UNAUTHENTICATED = { code: "UNAUTHENTICATED", message: "Please sign in to continue.", action: "sign_in", outcome: "not_applied" } as const;
+const AUTH_UNAVAILABLE = { code: "AUTH_UNAVAILABLE", message: "Authentication is temporarily unavailable.", action: "retry", outcome: "not_applied" } as const;
+
 // ================================================================ cases ====
 it("H01 actual GoTrue sessions: users A/B authenticate; missing/invalid sessions rejected; auth.uid() resolves through PostgREST", async () => {
   begin("H01", "real GoTrue sessions identify the right user end to end; missing or forged sessions get no provider or DB work", [users.a.id, users.b.id]);
@@ -648,13 +654,16 @@ it("H01 actual GoTrue sessions: users A/B authenticate; missing/invalid sessions
     call("forged session dashboard", "GET", "/dashboard", { jar: new Map(forged) }),
   ]);
   const page = await call("no session dashboard", "GET", "/dashboard");
-  check("missing sessions are rejected with the routes' existing contracts", () => {
-    expect(missing.map((r) => r.status)).toEqual([500, 401, 404, 500]);
-    expect(missing[0].body).toEqual({ error: { message: "Failed to create link token" }, success: false });
-    expect(missing[1].body).toEqual({ error: "Failed to find a user" });
+  check("missing sessions are rejected with the F2 contract: 401 UNAUTHENTICATED/sign_in/not_applied plus each route's legacy error", () => {
+    expect(missing.map((r) => r.status)).toEqual([401, 401, 401, 401]);
+    expect(missing[0].body).toEqual({ error: { message: "Failed to create link token" }, success: false, ...UNAUTHENTICATED });
+    expect(missing[1].body).toEqual({ error: "User is not authenticated", ...UNAUTHENTICATED });
+    expect(missing[2].body).toEqual({ error: "User is not authenticated", ...UNAUTHENTICATED });
+    expect(missing[3].body).toEqual({ error: "Failed to sync transactions", ...UNAUTHENTICATED });
   });
   check("forged sessions are rejected by GoTrue and never reach provider work", () => {
-    expect(invalid[0].status).toBe(500); expect(invalid[1].status).toBe(401);
+    expect(invalid[0]).toMatchObject({ status: 401, body: { error: { message: "Failed to create link token" }, success: false, ...UNAUTHENTICATED } });
+    expect(invalid[1]).toMatchObject({ status: 401, body: { error: "User is not authenticated", ...UNAUTHENTICATED } });
     expect(invalid[2].status).toBe(307); expect(invalid[2].location).toContain("/login");
     expect(active!.gateway.filter((g) => isUserLookup(g) && g.status === 403).length).toBeGreaterThan(0);
   });
@@ -834,6 +843,7 @@ it("H07 every changed route follows its normal contract over HTTP", async () => 
   const sync = await call("sync-transactions", "POST", "/api/plaid/sync-transactions", { jar: a.jar, json: { plaid_item_uuid: i.item } });
   plaid.byItem.set(i.key, { "/transactions/sync": () => page([], "c2") });
   const all = await call("sync-all", "POST", "/api/plaid/sync-all", { jar: a.jar });
+  const aItems = await sqlJson<string[]>(`select coalesce(json_agg(id order by id), '[]') from public.plaid_items where user_id='${users.a.id}'`);
   const exchangeProvider = `f17-h07-exch-${RUN}`; const exchangeToken = `synthetic-access-exch-${RUN}`;
   tokenItem.set(exchangeToken, "h07-exchange"); itemUser.set("h07-exchange", users.a.id); own(exchangeProvider, "h07-exchange");
   plaid.handlers["/item/public_token/exchange"] = () => ({ body: { access_token: exchangeToken, item_id: exchangeProvider, request_id: "s" } });
@@ -852,6 +862,11 @@ it("H07 every changed route follows its normal contract over HTTP", async () => 
   check("sync-transactions and sync-all succeed", () => {
     expect(sync).toMatchObject({ status: 200, body: { success: true, addedCount: 1 } });
     expect(all).toMatchObject({ status: 200, body: { success: true, notAttemptedItems: [], unconfirmedItems: [] } });
+    // F2.4.5: exactly one result per Item of A (listing order is not fixed); a zero-change sync is still "synced".
+    const results = (all.body as { itemResults: Array<{ plaidItemId: string; status: string }> }).itemResults;
+    expect(results.map((r) => r.plaidItemId).sort()).toEqual(aItems);
+    expect(results.every((r) => r.status === "synced")).toBe(true);
+    expect(results).toContainEqual({ plaidItemId: i.item, status: "synced", addedCount: 0, modifiedCount: 0, removedCount: 0 });
     expect(after).toMatchObject({ item: { cursor: "c2", lock_token_set: false } });
   });
   check("exchange creates exactly one Item with its secret and accounts for A", () => {
@@ -867,20 +882,23 @@ it("H08 provider timeouts over HTTP: per-request cap, exchange cap", async () =>
   plaid.byItem.set(i.key, { "/transactions/sync": () => "hang" });
   const sync = await call("sync-transactions with hanging provider", "POST", "/api/plaid/sync-transactions", { jar: a.jar, json: { plaid_item_uuid: i.item } });
   const s = await state(i);
-  check("sync-transactions -> 500 after ~10 s; failure recorded; lease released", () => {
-    expect(sync).toMatchObject({ status: 500, body: { error: "Failed to sync transactions" } });
+  check("sync-transactions -> 504 PROVIDER_TIMEOUT/retry after ~10 s (nothing applied: the provider call precedes both commits); failure recorded; lease released", () => {
+    expect(sync).toMatchObject({ status: 504, body: { error: "Failed to sync transactions", code: "PROVIDER_TIMEOUT", action: "retry", outcome: "not_applied",
+      accountRefreshStatus: "not_completed", transactionOutcome: "not_applied" } });
     expect(s).toMatchObject({ item: { last_sync_status: "failed", lock_token_set: false, cursor: "c0" } });
   });
   timing("provider request cap (sync-transactions)", sync.elapsedMs, 10_000, 2_500);
   expect(sync.elapsedMs).toBeGreaterThanOrEqual(9_500);
   plaid.handlers["/link/token/create"] = () => "hang";
   const link = await call("link-token with hanging provider", "POST", "/api/plaid/link-token", { jar: a.jar });
-  check("link-token -> 500 after the request cap", () => { expect(link).toMatchObject({ status: 500, body: { success: false } }); });
+  check("link-token -> 504 PROVIDER_TIMEOUT/retry after the request cap (a fresh token is safe; the abandoned request's outcome is unknown)", () => {
+    expect(link).toMatchObject({ status: 504, body: { error: { message: "Failed to create link token" }, success: false, code: "PROVIDER_TIMEOUT", action: "retry", outcome: "unknown" } });
+  });
   timing("provider request cap (link-token)", link.elapsedMs, 10_000, 2_500);
   plaid.handlers["/item/public_token/exchange"] = () => "hang";
   const ex = await call("exchange with hanging provider", "POST", "/api/plaid/exchange", { jar: a.jar, json: { public_token: "public-sandbox-synthetic", metadata: null } });
-  check("exchange -> 503 outcome unconfirmed after the exchange cap (never a confirmed failure)", () => {
-    expect(ex).toMatchObject({ status: 503, body: { code: "CONNECTION_OUTCOME_UNCONFIRMED" } });
+  check("exchange -> 503 outcome unconfirmed after the exchange cap (never a confirmed failure, never a replay instruction)", () => {
+    expect(ex).toMatchObject({ status: 503, body: { code: "CONNECTION_OUTCOME_UNCONFIRMED", action: "check_status", outcome: "unknown" } });
   });
   timing("exchange cap", ex.elapsedMs, 15_000, 2_500);
   expect(ex.elapsedMs).toBeGreaterThanOrEqual(14_500);
@@ -895,8 +913,9 @@ it("H09 unknown commit outcomes over HTTP: accounts, transactions, exchange", as
   fault(isRpc("commit_plaid_accounts", i.item), { kind: "hold" });
   const acc = await call("refresh-accounts, accounts commit response lost", "POST", "/api/plaid/refresh-accounts", { jar: a.jar, json: { plaidItemUuid: i.item } });
   const si = await state(i);
-  check("accounts: 500 accountRefreshStatus=unconfirmed; the write did commit; exactly one commit request", () => {
-    expect(acc).toMatchObject({ status: 500, body: { accountRefreshStatus: "unconfirmed", accountRefreshSucceeded: false } });
+  check("accounts: 503 SYNC_OUTCOME_UNCONFIRMED, accountRefreshStatus=unconfirmed, transactions not applied; the write did commit; exactly one commit request", () => {
+    expect(acc).toMatchObject({ status: 503, body: { error: "Account refresh outcome is unconfirmed", accountRefreshStatus: "unconfirmed", accountRefreshSucceeded: false,
+      code: "SYNC_OUTCOME_UNCONFIRMED", action: "retry", outcome: "unknown", transactionOutcome: "not_applied" } });
     expect(si).toMatchObject({ accounts: [{ id: "acc-1", balance: 777 }] });
     expect(gw(active!, isRpc("commit_plaid_accounts", i.item))).toHaveLength(1);
     expect(gw(active!, isRpc("commit_plaid_sync", i.item))).toHaveLength(0);
@@ -906,8 +925,9 @@ it("H09 unknown commit outcomes over HTTP: accounts, transactions, exchange", as
   fault(isRpc("commit_plaid_sync", j.item), { kind: "hold" });
   const txr = await call("refresh-accounts, transaction commit response lost", "POST", "/api/plaid/refresh-accounts", { jar: a.jar, json: { plaidItemUuid: j.item } });
   const sj = await state(j);
-  check("transactions: 500 TRANSACTION_SYNC_OUTCOME_UNCONFIRMED; committed rows and cursor present; one commit request", () => {
-    expect(txr).toMatchObject({ status: 500, body: { error: "TRANSACTION_SYNC_OUTCOME_UNCONFIRMED", transactionSyncStatus: "unconfirmed", accountRefreshStatus: "succeeded" } });
+  check("transactions: 503 SYNC_OUTCOME_UNCONFIRMED (partial: accounts confirmed, transactions unknown, never a rollback); committed rows and cursor present; one commit request", () => {
+    expect(txr).toMatchObject({ status: 503, body: { error: "TRANSACTION_SYNC_OUTCOME_UNCONFIRMED", transactionSyncStatus: "unconfirmed", accountRefreshStatus: "succeeded",
+      accountRefreshSucceeded: true, code: "SYNC_OUTCOME_UNCONFIRMED", action: "retry", outcome: "partial", transactionOutcome: "unknown" } });
     expect(sj).toMatchObject({ item: { cursor: "c1" }, transactions: [{ id: tid("h09-t1") }] });
     expect(gw(active!, isRpc("commit_plaid_sync", j.item))).toHaveLength(1);
   });
@@ -917,7 +937,7 @@ it("H09 unknown commit outcomes over HTTP: accounts, transactions, exchange", as
   const ex = await call("exchange, initialization response lost", "POST", "/api/plaid/exchange", { jar: a.jar, json: { public_token: "public-sandbox-synthetic", metadata: null } });
   const created = await sqlJson(`select json_build_object('items', (select count(*) from public.plaid_items where plaid_item_id='${provider}'), 'secrets', (select count(*) from public.plaid_item_secrets s join public.plaid_items i on i.id=s.plaid_item_id where i.plaid_item_id='${provider}'))`);
   check("exchange: 503 CONNECTION_OUTCOME_UNCONFIRMED; the Item exists exactly once; no replay or compensation", () => {
-    expect(ex).toMatchObject({ status: 503, body: { code: "CONNECTION_OUTCOME_UNCONFIRMED" } });
+    expect(ex).toMatchObject({ status: 503, body: { code: "CONNECTION_OUTCOME_UNCONFIRMED", action: "check_status", outcome: "unknown" } });
     expect(created).toEqual({ items: 1, secrets: 1 });
     expect(gw(active!, isRpc("initialize_plaid_item"))).toHaveLength(1);
     expect(active!.gateway.filter((g) => g.method === "DELETE")).toEqual([]);
@@ -953,12 +973,22 @@ it("H10 sync-all partial results: completed, failed, unconfirmed and unattempted
   const after = Object.fromEntries(await Promise.all(items.map(async (x) => [x.key, await state(x)])));
   step("DB before/after", { before, after });
   const body = r.body as Record<string, unknown>;
-  check("500 partial result: failed + unconfirmed + not attempted are all reported", () => {
-    expect(r.status).toBe(500);
-    expect(body).toMatchObject({ success: false, syncedItemCount: 2 });
+  check("503 SYNC_OUTCOME_UNCONFIRMED/check_status/partial: failed + unconfirmed + not attempted are all reported (legacy arrays kept)", () => {
+    expect(r.status).toBe(503);
+    expect(body).toMatchObject({ success: false, syncedItemCount: 2, code: "SYNC_OUTCOME_UNCONFIRMED", action: "check_status", outcome: "partial" });
     expect(body.failedItems).toEqual(expect.arrayContaining([{ plaidItemId: fail.item, error: "SYNC_FAILED" }, { plaidItemId: unconf.item, error: "SYNC_FAILED" }]));
     expect(body.unconfirmedItems).toEqual([unconf.item]);
     expect(body.notAttemptedItems).toEqual([late.item]);
+  });
+  check("itemResults: exactly one result per Item, in processing order, with per-Item outcomes (confirmed and uncertain kept apart)", () => {
+    expect(body.itemResults).toEqual([
+      { plaidItemId: done.item, status: "synced", addedCount: 1, modifiedCount: 0, removedCount: 0 },
+      { plaidItemId: fail.item, status: "failed", failure: { code: "INTERNAL_ERROR", message: "An unexpected error occurred.", action: "none", accountRefreshStatus: "not_completed" } },
+      { plaidItemId: slow.item, status: "synced", addedCount: 2, modifiedCount: 0, removedCount: 0 },
+      { plaidItemId: unconf.item, status: "failed", failure: { code: "SYNC_OUTCOME_UNCONFIRMED", message: "The sync outcome could not be confirmed. Some changes may already have been saved.",
+        action: "retry", outcome: "partial", accountRefreshStatus: "succeeded", transactionOutcome: "unknown" } },
+      { plaidItemId: late.item, status: "not_attempted", reason: "deadline_budget" },
+    ]);
   });
   check("DB: completed Items committed; the unconfirmed commit landed; the unattempted Item untouched; no lease left", () => {
     expect(after[done.key]).toMatchObject({ item: { cursor: "c1", last_sync_status: "succeeded", lock_token_set: false } });
@@ -1052,8 +1082,9 @@ it("H12 M4: wire 404 with [] or an empty body through the routes is never a conf
   check("webhook lookup/revoke 404 -> 503 retry (not 200 ignored)", () => {
     expect(lookup).toMatchObject({ status: 503, body: { retry: true } }); expect(revoke).toMatchObject({ status: 503, body: { retry: true } });
   });
-  check("commit 404 -> 500 failure, never success; nothing committed; lease released", () => {
-    expect(commit).toMatchObject({ status: 500, body: { error: "Failed to sync transactions" } });
+  check("commit 404 -> 503 SYNC_OUTCOME_UNCONFIRMED (never success, never a confirmed rollback); nothing committed; lease released", () => {
+    expect(commit).toMatchObject({ status: 503, body: { error: "Failed to sync transactions", code: "SYNC_OUTCOME_UNCONFIRMED", action: "retry",
+      outcome: "partial", accountRefreshStatus: "succeeded", transactionOutcome: "unknown" } });
     expect(si).toMatchObject({ item: { cursor: "c0", lock_token_set: false }, transactions: [] });
   });
   check("user-session read 404 is not success (no link token issued)", () => {
@@ -1148,7 +1179,7 @@ it("H04 Auth faults through the fault-injection boundary", async () => {
   rules = [];
   const a2 = await call("(a) next request with the rotated session", "POST", route, { jar: sa.jar });
   check("(a) 503 with the rotated session cookie; GoTrue rotated the refresh token; the next request succeeds", () => {
-    expect(a1).toMatchObject({ status: 503, body: { error: "Bank authentication temporarily unavailable" } });
+    expect(a1).toMatchObject({ status: 503, body: { error: "Bank authentication temporarily unavailable", ...AUTH_UNAVAILABLE } });
     expect(authCookies(a1).some((c) => !c.cleared && c.valueChanged)).toBe(true);
     expect(fpA1).not.toBe(fpA);
     expect(rowsA.filter((r) => r.revoked)).toHaveLength(1); expect(rowsA.filter((r) => !r.revoked && r.parent)).toHaveLength(1);
@@ -1187,7 +1218,7 @@ it("H04 Auth faults through the fault-injection boundary", async () => {
   check("(d) confirmed rejection clears the session cookie and the request is rejected", () => {
     expect(active!.gateway.filter(isRefresh).some((g) => g.status === 400)).toBe(true);
     expect(authCookies(d1).some((c) => c.cleared)).toBe(true);
-    expect(d1.status).toBe(500); expect(d1.body).toEqual({ error: { message: "Failed to create link token" }, success: false });
+    expect(d1.status).toBe(401); expect(d1.body).toEqual({ error: { message: "Failed to create link token" }, success: false, ...UNAUTHENTICATED });
   });
   // (e) late continuation: user lookup answered after the proxy already responded.
   const se = early.h04e;
@@ -1200,7 +1231,7 @@ it("H04 Auth faults through the fault-injection boundary", async () => {
   step("(e) late user lookup", { arrivedAtMs: lateLookup?.arrivedAtMs, clientClosedAtMs: lateLookup?.clientClosedAtMs, upstreamMs: lateLookup?.upstreamMs,
     delivered: lateLookup?.delivered, proxyRespondedAtMs: e1.startedAtMs + e1.elapsedMs });
   check("(e) 503 at the bound; the app aborted the lookup then, so the late answer found no client; the browser session works", () => {
-    expect(e1.status).toBe(503);
+    expect(e1).toMatchObject({ status: 503, body: { error: "Bank authentication temporarily unavailable", ...AUTH_UNAVAILABLE } });
     expect(authCookies(e1).some((c) => !c.cleared && c.valueChanged)).toBe(true);
     expect(lateLookup?.delivered).toBe("client-gone-before-response");
     expect(lateLookup!.clientClosedAtMs!).toBeLessThanOrEqual(e1.startedAtMs + e1.elapsedMs + 50);
@@ -1232,7 +1263,7 @@ it("H16 F1.8 A1: no late refresh dispatch after the proxy's 503 while Auth is re
     refreshesOnTheWire: refreshes.map((g) => ({ atMs: g.arrivedAtMs, relMs: g.arrivedAtMs - r1.startedAtMs, status: g.status, fault: g.fault ?? null })) });
   step("refresh-token rows (no values): before, after the horizon", { rows0, rows1 });
   check("(1) 503 at the preparation bound; no cookie cleared or set", () => {
-    expect(r1).toMatchObject({ status: 503, body: { error: "Bank authentication temporarily unavailable" } });
+    expect(r1).toMatchObject({ status: 503, body: { error: "Bank authentication temporarily unavailable", ...AUTH_UNAVAILABLE } });
     expect(authCookies(r1)).toEqual([]);
   });
   timing("proxy preparation bound (refresh 503 until response)", r1.elapsedMs, 4_000, 1_500);
@@ -1430,12 +1461,12 @@ it("H19 F1.8.1 D12/R1: pre-route body receipt on proxy-matched paths (production
   const route = "/api/plaid/sync-transactions";
   const head = (o: { len?: number; cookie?: boolean; chunked?: boolean }) => `POST ${route} HTTP/1.1\r\nHost: 127.0.0.1:${APP_PORT}\r\nContent-Type: application/json\r\n` +
     `${o.cookie ? `Cookie: ${cookie}\r\n` : ""}${o.chunked ? "Transfer-Encoding: chunked\r\n" : `Content-Length: ${o.len}\r\n`}\r\n`;
-  // Controls: complete small bodies are answered immediately (no session -> 500, the contract H01 records for this
+  // Controls: complete small bodies are answered immediately (no session -> 401, the contract H01 records for this
   // route; session + non-object body -> 400).
   const ctlAnon = await rawRequest("control: unauthenticated complete body", head({ len: 2 }), [{ data: "{}" }], 10_000);
   const ctlAuth = await rawRequest("control: authenticated complete non-object body", head({ len: 2, cookie: true }), [{ data: "[]" }], 10_000);
   check("controls answer immediately", () => {
-    expect(ctlAnon).toMatchObject({ status: 500, complete: true }); expect(ctlAuth).toMatchObject({ status: 400, complete: true });
+    expect(ctlAnon).toMatchObject({ status: 401, complete: true }); expect(ctlAuth).toMatchObject({ status: 400, complete: true });
   });
   // Short window: stalled bodies, with and without a session.
   const [anon20, auth20] = await Promise.all([

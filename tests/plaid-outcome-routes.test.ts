@@ -35,7 +35,9 @@ const invalidPublicToken = () => Object.assign(new Error("synthetic"), { isAxios
 function database(items: Array<{ id: string }> = [{ id: ITEM }]) {
   return {
     rpc: mocks.rpc,
-    auth: { getUser: vi.fn(async () => ({ data: { user: { id: "user" } }, error: null })) },
+    // F2.4.3/F2.4.5: only sync-transactions and sync-all read this, through
+    // requireApiUser, which requires a UUID user id (exchange uses grabUser).
+    auth: { getUser: vi.fn(async () => ({ data: { user: { id: "00000000-0000-4000-8000-0000000000b1" } }, error: null })) },
     from: vi.fn((table: string) => {
       const chain = {
         select: () => chain, eq: () => chain, retry: () => chain,
@@ -130,6 +132,11 @@ it("M3 sync-all: when no classified response is produced within the response mar
   await until(() => mocks.syncPlaidItem.mock.calls.length === 1);
   jump(LIMITS.route); await vi.advanceTimersByTimeAsync(LIMITS.route);
   const response = await pending;
-  expect(response.status).toBe(500);
-  expect(await response.json()).toEqual({ error: "Bank connection request failed" });
+  // F2.4.6: the route-root fallback is a request deadline, not a provider
+  // timeout; a sync may already have committed, so check_status/unknown.
+  expect(response.status).toBe(504);
+  expect(await response.json()).toEqual({
+    error: "Bank connection request failed", code: "REQUEST_DEADLINE_EXCEEDED",
+    message: "The request did not complete in time.", action: "check_status", outcome: "unknown",
+  });
 });

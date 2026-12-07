@@ -1,5 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { NextRequest } from "next/server";
+import { AuthSessionMissingError } from "@supabase/supabase-js";
 import { sensitiveError, sentinels } from "./fixtures";
 import { SyncFailureError } from "@/features/plaid/server/syncFailureError";
 import { SyncCommitUnconfirmedError } from "@/features/plaid/server/db";
@@ -59,9 +60,11 @@ import { POST as syncAll } from "@/app/api/plaid/sync-all/route";
 import { POST as repair } from "@/app/api/plaid/update-link-token/route";
 import { POST as webhook } from "@/app/api/plaid/webhook/route";
 
+// F2.4.6: every user-facing route authenticates through requireApiUser, which
+// requires a UUID user id. The shared fixture user is a valid synthetic UUID.
 const item = {
   id: "00000000-0000-4000-8000-0000000000a1",
-  user_id: "user-uuid",
+  user_id: "00000000-0000-4000-8000-0000000000b1",
   plaid_item_id: "provider-item",
   transactions_cursor: null,
   status: "active",
@@ -88,7 +91,7 @@ function database(owned = true, items = [item]) {
       getUser: vi
         .fn()
         .mockResolvedValue({
-          data: { user: { id: "user-uuid" } },
+          data: { user: { id: item.user_id } },
           error: null,
         }),
     },
@@ -127,6 +130,29 @@ function request(body: object = {}) {
 }
 const itemRequest = () =>
   request({ plaid_item_uuid: item.id, plaidItemUuid: item.id });
+// F2.4.3/F2.4.4: sync-transactions and refresh-accounts authenticate through
+// requireApiUser. Since F2.4.6 the shared fixture user is already this UUID;
+// the helpers are kept so each call site states its authenticated user.
+const syncUserId = item.user_id;
+function withSyncUser(db = database()) {
+  db.auth.getUser.mockResolvedValue({ data: { user: { id: syncUserId } }, error: null });
+  return db;
+}
+const syncTx = () => {
+  mocks.createClient.mockResolvedValueOnce(withSyncUser());
+  return sync(itemRequest());
+};
+const refreshTx = () => {
+  mocks.createClient.mockResolvedValueOnce(withSyncUser());
+  return refresh(itemRequest());
+};
+// F2.4.5: sync-all also uses requireApiUser. Keep the client (and Items) the
+// test configured, and authenticate it with the valid synthetic UUID.
+const syncAllTx = () => {
+  const configured = mocks.createClient.getMockImplementation()!;
+  mocks.createClient.mockImplementationOnce(async () => withSyncUser(await configured()));
+  return syncAll();
+};
 const webhookRequest = () =>
   request({
     item_id: item.plaid_item_id,
@@ -134,7 +160,16 @@ const webhookRequest = () =>
     webhook_code: "SYNC_UPDATES_AVAILABLE",
   });
 const cases = [
-  { name: "link-token", run: () => link(), failure: mocks.linkTokenCreate },
+  {
+    name: "link-token",
+    run: () => {
+      const db = database();
+      db.auth.getUser.mockResolvedValue({ data: { user: { id: "00000000-0000-4000-8000-000000000001" } }, error: null });
+      mocks.createClient.mockResolvedValueOnce(db);
+      return link();
+    },
+    failure: mocks.linkTokenCreate,
+  },
   {
     name: "exchange",
     run: () => exchange(request({ public_token: "fixture-public-token" })),
@@ -147,16 +182,16 @@ const cases = [
   },
   {
     name: "refresh-accounts",
-    run: () => refresh(itemRequest()),
+    run: () => refreshTx(),
     failure: mocks.syncPlaidItem,
   },
 
   {
     name: "sync-transactions",
-    run: () => sync(itemRequest()),
+    run: () => syncTx(),
     failure: mocks.syncPlaidItem,
   },
-  { name: "sync-all", run: () => syncAll(), failure: mocks.syncPlaidItem },
+  { name: "sync-all", run: () => syncAllTx(), failure: mocks.syncPlaidItem },
   {
     name: "update-link-token",
     run: () => repair(itemRequest()),
@@ -174,7 +209,7 @@ beforeEach(() => {
 
   mocks.createClient.mockResolvedValue(database());
   mocks.createServerRoleClient.mockReturnValue(database());
-  mocks.grabUser.mockResolvedValue({ id: "user-uuid" });
+  mocks.grabUser.mockResolvedValue({ id: item.user_id });
   mocks.linkTokenCreate.mockResolvedValue({
     data: { link_token: "fixture-link-token" },
   });
@@ -245,7 +280,7 @@ describe.each(cases)("$name route", ({ name, run, failure }) => {
 it.each([add, refresh, sync, repair])(
   "checks ownership before privileged secret access",
   async (route) => {
-    mocks.createClient.mockResolvedValue(database(false));
+    mocks.createClient.mockResolvedValue(withSyncUser(database(false)));
     const response = await route(itemRequest());
     expect(response.status).toBeGreaterThanOrEqual(400);
     expect(mocks.createServerRoleClient).not.toHaveBeenCalled();
@@ -254,7 +289,9 @@ it.each([add, refresh, sync, repair])(
 
 it("rejects unauthenticated sync-all before privileged access", async () => {
   const db = database();
-  db.auth.getUser.mockResolvedValue({ data: { user: null }, error: null });
+  // F2.4.5: a missing session is AuthSessionMissingError -> 401 (was 404 for SDK
+  // errors). {user:null, error:null} is a malformed answer -> 500 (F2.4.1).
+  db.auth.getUser.mockResolvedValue({ data: { user: null }, error: new AuthSessionMissingError() });
   mocks.createClient.mockResolvedValue(db);
   expect((await syncAll()).status).toBe(401);
   expect(mocks.createServerRoleClient).not.toHaveBeenCalled();
@@ -265,7 +302,7 @@ it("preserves login-required recovery without exposing the original error", asyn
     new SyncFailureError(sensitiveError("ITEM_LOGIN_REQUIRED"), "recorded"),
   );
 
-  const response = await sync(itemRequest());
+  const response = await syncTx();
 
   expect(response.status).toBe(409);
 
@@ -279,7 +316,7 @@ it("preserves login-required recovery without exposing the original error", asyn
 
 it("preserves the busy-sync contract", async () => {
   mocks.syncPlaidItem.mockResolvedValue({ status: "busy" });
-  expect((await sync(itemRequest())).status).toBe(409);
+  expect((await syncTx()).status).toBe(409);
   const response = await webhook(webhookRequest());
   expect(response.status).toBe(429);
   expect(response.headers.get("retry-after")).toBe("30");
@@ -304,9 +341,9 @@ it("contains unexpected failures outside the webhook sync catch", async () => {
 });
 
 it.each([
-  { name: "sync-transactions", run: () => sync(itemRequest()) },
-  { name: "sync-all", run: () => syncAll() },
-  { name: "refresh-accounts", run: () => refresh(itemRequest()) },
+  { name: "sync-transactions", run: () => syncTx() },
+  { name: "sync-all", run: () => syncAllTx() },
+  { name: "refresh-accounts", run: () => refreshTx() },
   { name: "verified webhook", run: () => webhook(webhookRequest()) },
 ])("$name uses Service Role Client for synchronization", async ({ run }) => {
   // Create a distinct Service Role mock.
@@ -342,7 +379,7 @@ it("exchange initializes all records through one privileged RPC", async () => {
   expect(adminClient.rpc).toHaveBeenCalledExactlyOnceWith(
     "initialize_plaid_item",
     {
-      p_user_id: "user-uuid",
+      p_user_id: item.user_id,
       p_plaid_item_id: "provider-item",
       p_access_token: sentinels[0],
       p_institution_id: null,
@@ -517,9 +554,9 @@ it("exchange does not initialize records when account fetch fails", async () => 
 });
 
 it.each([
-  { name: "sync-transactions", run: () => sync(itemRequest()) },
-  { name: "sync-all", run: () => syncAll() },
-  { name: "refresh-accounts", run: () => refresh(itemRequest()) },
+  { name: "sync-transactions", run: () => syncTx() },
+  { name: "sync-all", run: () => syncAllTx() },
+  { name: "refresh-accounts", run: () => refreshTx() },
 ])("$name leaves failure recording to the worker", async ({ run }) => {
   // User Clientとは異なるオブジェクト
   const adminClient = database();
@@ -538,9 +575,9 @@ it.each([
 });
 
 const syncRoutes = [
-  { name: "sync", run: () => sync(itemRequest()) },
-  { name: "refresh", run: () => refresh(itemRequest()) },
-  { name: "all", run: () => syncAll() },
+  { name: "sync", run: () => syncTx() },
+  { name: "refresh", run: () => refreshTx() },
+  { name: "all", run: () => syncAllTx() },
 ];
 
 describe.each(syncRoutes)("$name fenced failure responses", ({ name, run }) => {
@@ -651,7 +688,7 @@ it.each(["skipped", "recorded", "failed"] as const)(
         new SyncFailureError(sensitiveError("ITEM_LOGIN_REQUIRED"), recording),
       )
       .mockResolvedValueOnce({ status: "busy" });
-    const response = await syncAll();
+    const response = await syncAllTx();
     expect(response.status).toBe(recording === "failed" ? 500 : 409);
     expect(await response.json()).toMatchObject({
       success: false,
@@ -682,7 +719,7 @@ it("aggregates multiple failures and prioritizes unconfirmed failures over repai
       new SyncFailureError(sensitiveError("ITEM_LOGIN_REQUIRED"), "recorded"),
     )
     .mockRejectedValueOnce(new SyncFailureError(sensitiveError(), "failed"));
-  const response = await syncAll();
+  const response = await syncAllTx();
   expect(response.status).toBe(500);
   const body = await response.json();
   expect(body.failedItems).toHaveLength(2);
@@ -691,7 +728,7 @@ it("aggregates multiple failures and prioritizes unconfirmed failures over repai
 it("reports refresh busy without claiming account success", async () => {
   mocks.syncPlaidItem.mockResolvedValue({ status: "busy" });
 
-  const response = await refresh(itemRequest());
+  const response = await refreshTx();
 
   expect(response.status).toBe(409);
 
@@ -710,7 +747,7 @@ it("reports refresh busy without claiming account success", async () => {
 it("retains the aggregate busy contract", async () => {
   mocks.syncPlaidItem.mockResolvedValue({ status: "busy" });
 
-  const response = await syncAll();
+  const response = await syncAllTx();
 
   expect(await response.json()).toMatchObject({
     success: true,
@@ -796,13 +833,16 @@ it.each([sync, refresh])(
   "does not use privileged access when user lookup fails",
   async (route) => {
     mocks.grabUser.mockRejectedValue(new Error("Unauthenticated"));
+    const db = database();
+    db.auth.getUser.mockResolvedValue({ data: { user: null }, error: new Error("Unauthenticated") });
+    mocks.createClient.mockResolvedValue(db);
     expect((await route(itemRequest())).status).toBeGreaterThanOrEqual(400);
     expect(mocks.createServerRoleClient).not.toHaveBeenCalled();
   },
 );
 
 it("delegates account refresh to the shared worker", async () => {
-  const response = await refresh(itemRequest());
+  const response = await refreshTx();
 
   expect(response.status).toBe(200);
 
@@ -860,7 +900,7 @@ it.each([
       ),
     );
 
-    const response = await refresh(itemRequest());
+    const response = await refreshTx();
 
     expect(response.status).toBe(httpStatus);
 
@@ -883,13 +923,19 @@ it("preserves transaction commit uncertainty after accounts succeeded", async ()
       "succeeded",
     ),
   );
-  const response = await refresh(itemRequest());
-  expect(response.status).toBe(500);
+  const response = await refreshTx();
+  // F2.4.4: unknown commit outcomes are 503 SYNC_OUTCOME_UNCONFIRMED (was 500).
+  expect(response.status).toBe(503);
   expect(await response.json()).toEqual({
     error: "TRANSACTION_SYNC_OUTCOME_UNCONFIRMED",
     accountRefreshSucceeded: true,
     accountRefreshStatus: "succeeded",
     transactionSyncStatus: "unconfirmed",
+    code: "SYNC_OUTCOME_UNCONFIRMED",
+    message: "The sync outcome could not be confirmed. Some changes may already have been saved.",
+    action: "retry",
+    outcome: "partial",
+    transactionOutcome: "unknown",
   });
   expect(mocks.recordSyncFailure).not.toHaveBeenCalled();
   expect(mocks.recordItemError).not.toHaveBeenCalled();
@@ -903,12 +949,18 @@ it("keeps account commit uncertainty distinct from transaction uncertainty", asy
       "unconfirmed",
     ),
   );
-  const response = await refresh(itemRequest());
-  expect(response.status).toBe(500);
+  const response = await refreshTx();
+  // F2.4.4: unknown commit outcomes are 503 SYNC_OUTCOME_UNCONFIRMED (was 500).
+  expect(response.status).toBe(503);
   expect(await response.json()).toEqual({
     error: "Account refresh outcome is unconfirmed",
     accountRefreshSucceeded: false,
     accountRefreshStatus: "unconfirmed",
+    code: "SYNC_OUTCOME_UNCONFIRMED",
+    message: "The sync outcome could not be confirmed. Some changes may already have been saved.",
+    action: "retry",
+    outcome: "unknown",
+    transactionOutcome: "not_applied",
   });
   expect(mocks.recordSyncFailure).not.toHaveBeenCalled();
 });
@@ -1117,9 +1169,11 @@ it.each([true, false])(
 
 // Recovery responses are separate from successful financial synchronization.
 it.each([
-  { name: "sync-transactions", run: () => sync(itemRequest()), status: 409, extra: {} },
-  { name: "refresh-accounts", run: () => refresh(itemRequest()), status: 409,
-    extra: { accountRefreshSucceeded: false, accountRefreshStatus: "not_completed" } },
+  { name: "sync-transactions", run: () => syncTx(), status: 409,
+    extra: { code: "ITEM_LOGIN_REQUIRED", action: "reconnect", outcome: "not_applied" } },
+  { name: "refresh-accounts", run: () => refreshTx(), status: 409,
+    extra: { accountRefreshSucceeded: false, accountRefreshStatus: "not_completed",
+      code: "ITEM_LOGIN_REQUIRED", action: "reconnect", outcome: "not_applied" } },
   { name: "webhook", run: () => webhook(webhookRequest()), status: 200, extra: { ok: true } },
 ])("R01/R02/R04 $name preserves the login-required response", async ({ run, status, extra }) => {
   mocks.syncPlaidItem.mockResolvedValue({ status: "login_required", rawProviderData: sentinels });
@@ -1141,13 +1195,16 @@ it("R03 sync-all continues after login_required and counts only successful Items
   mocks.createClient.mockResolvedValue(database(true, [item, { ...item, id: "second" }]));
   mocks.syncPlaidItem.mockResolvedValueOnce({ status: "login_required" })
     .mockResolvedValueOnce({ status: "synced", addedCount: 7, modifiedCount: 3, removedCount: 2 });
-  const response = await syncAll();
+  const response = await syncAllTx();
   expect(response.status).toBe(409);
+  // F2.4.5: legacy fields unchanged; code/action/outcome and itemResults are additive.
   expect(await response.json()).toEqual({
     success: false, error: "ITEM_LOGIN_REQUIRED", message: "Your bank connection needs to be updated.", plaidItemId: item.id,
+    code: "ITEM_LOGIN_REQUIRED", action: "reconnect", outcome: "partial",
     addedCount: 7, modifiedCount: 3, removedCount: 2, busyItemCount: 0, syncedItemCount: 1,
     failedItems: [{ plaidItemId: item.id, error: "ITEM_LOGIN_REQUIRED" }],
     notAttemptedItems: [], unconfirmedItems: [], skippedItems: [],
+    itemResults: expect.any(Array),
   });
   expect(mocks.syncPlaidItem.mock.calls.map(([arg]) => arg.plaidItemUuid)).toEqual([item.id, "second"]);
   expect(mocks.recordSyncFailure).not.toHaveBeenCalled();
@@ -1158,12 +1215,17 @@ it.each(["failed", "skipped"] as const)("R03 recovery keeps sync-all priority ve
   mocks.syncPlaidItem.mockResolvedValueOnce({ status: "login_required" })
     .mockRejectedValueOnce(new SyncFailureError(sensitiveError(), recordingStatus))
     .mockResolvedValueOnce({ status: "synced", addedCount: 2, modifiedCount: 1, removedCount: 0 });
-  const response = await syncAll();
-  expect(response.status).toBe(recordingStatus === "failed" ? 500 : 409);
+  const response = await syncAllTx();
+  // F2.4.5: login-required plus a different failure is heterogeneous: 500
+  // SYNC_BATCH_INCOMPLETE/check_status (was 409 for "skipped"). The legacy
+  // representative error and plaidItemId selection is unchanged.
+  expect(response.status).toBe(500);
   expect(await response.json()).toEqual({
     success: false,
     error: recordingStatus === "failed" ? "Failed to sync transactions" : "ITEM_LOGIN_REQUIRED",
-    message: recordingStatus === "failed" ? "Some bank connections could not be synchronized. Please retry." : "Your bank connection needs to be updated.",
+    message: "Some bank connections could not be synchronized.",
+    code: "SYNC_BATCH_INCOMPLETE", action: "check_status", outcome: "partial",
+    itemResults: expect.any(Array),
     ...(recordingStatus === "failed" ? {} : { plaidItemId: item.id }),
     addedCount: 2, modifiedCount: 1, removedCount: 0, busyItemCount: 0, syncedItemCount: 1,
     notAttemptedItems: [], unconfirmedItems: [], skippedItems: recordingStatus === "skipped" ? ["second"] : [],
@@ -1186,7 +1248,11 @@ it("R05 refuses update-link for an owned revoked Item before privileged secret a
   mocks.createClient.mockResolvedValue(db);
   const response = await repair(itemRequest());
   expect(response.status).toBe(409);
-  expect(await response.json()).toEqual({ error: "ITEM_REVOKED", message: "This bank connection has been disconnected." });
+  // F2.4.6: legacy error and message unchanged; code/action/outcome are additive.
+  expect(await response.json()).toEqual({
+    error: "ITEM_REVOKED", message: "This bank connection has been disconnected.",
+    code: "ITEM_REVOKED", action: "check_status", outcome: "not_applied",
+  });
   const lookup = db.from.mock.results[0].value;
   expect(lookup.select).toHaveBeenCalledExactlyOnceWith("id, status");
   expect(lookup.eq.mock.calls).toEqual([["user_id", item.user_id], ["id", item.id]]);
@@ -1278,7 +1344,7 @@ it("D33/D34 sync-all reports unattempted Items when route reserves no longer fit
       vi.advanceTimersByTime(42_000);
       return { status: "synced", addedCount: 2, modifiedCount: 0, removedCount: 0 };
     });
-    const response = await syncAll();
+    const response = await syncAllTx();
     expect(response.status).toBe(500);
     expect(await response.json()).toMatchObject({ success: false, addedCount: 2, syncedItemCount: 1, notAttemptedItems: ["second", "third"] });
     expect(mocks.syncPlaidItem).toHaveBeenCalledOnce();
@@ -1290,13 +1356,13 @@ it("D32 sync-all can continue after an Item timeout while the parent has capacit
   mocks.createClient.mockResolvedValue(database(true, [item, { ...item, id: "second" }]));
   mocks.syncPlaidItem.mockRejectedValueOnce(new SyncFailureError(new DeadlineError("PROVIDER_TIMEOUT"), "recorded"))
     .mockResolvedValueOnce({ status: "synced", addedCount: 3, modifiedCount: 0, removedCount: 0 });
-  const response = await syncAll();
+  const response = await syncAllTx();
   expect(await response.json()).toMatchObject({ syncedItemCount: 1, addedCount: 3, notAttemptedItems: [], failedItems: [{ plaidItemId: item.id, error: "SYNC_FAILED" }] });
   expect(mocks.syncPlaidItem).toHaveBeenCalledTimes(2);
 });
 it("D20 sync-all lists ambiguous commits separately from unattempted Items", async () => {
   mocks.syncPlaidItem.mockRejectedValueOnce(new SyncFailureError(new SyncCommitUnconfirmedError(new Error("synthetic")), "failed"));
-  const response = await syncAll();
+  const response = await syncAllTx();
   expect(await response.json()).toMatchObject({ syncedItemCount: 0, unconfirmedItems: [item.id], notAttemptedItems: [] });
 });
 it.each(["PROVIDER_TIMEOUT", "SYNC_DEADLINE_EXCEEDED"] as const)("D37/D40 webhook %s requests redelivery instead of acknowledging", async (code) => {
@@ -1316,9 +1382,14 @@ it("D36/D40 verification-key unavailability is retryable and never processes an 
 it("D41 exchange preparation expiry rejects before dispatch and is not an unknown provider outcome", async () => {
   vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "performance"] });
   try {
-    mocks.grabUser.mockImplementationOnce(async () => { vi.advanceTimersByTime(4500); return { id: item.user_id }; });
+    // F2.4.6: exchange authenticates through requireApiUser; an expired Auth
+    // preparation is AUTH_UNAVAILABLE/not_applied (was a generic 500).
+    const db = database();
+    db.auth.getUser.mockImplementationOnce(async () => { vi.advanceTimersByTime(4500); return { data: { user: { id: item.user_id } }, error: null }; });
+    mocks.createClient.mockResolvedValueOnce(db);
     const response = await exchange(request({ public_token: "synthetic" }));
-    expect(response.status).toBe(500); expect(await response.json()).not.toHaveProperty("code", "CONNECTION_OUTCOME_UNCONFIRMED");
+    expect(response.status).toBe(503);
+    expect(await response.json()).toMatchObject({ code: "AUTH_UNAVAILABLE", action: "retry", outcome: "not_applied" });
     expect(mocks.itemPublicTokenExchange).not.toHaveBeenCalled();
   } finally { vi.useRealTimers(); }
 });

@@ -1,7 +1,8 @@
-import { preparation, providerRequest } from "@/features/plaid/server/deadline";
+import { DeadlineError, preparation, providerRequest } from "@/features/plaid/server/deadline";
 import { logPlaidError } from "@/features/plaid/server/errors";
 import { withPlaidErrorBoundary } from "../lib/error-boundary";
-import { BODY_LIMITS, readJsonObject } from "../lib/requestBody";
+import { BODY_LIMITS, readJsonObject, requestBodyFailure } from "../lib/requestBody";
+import { errorResponse } from "../lib/errorResponse";
 // 1. determine which plaid item user wants to add account to
 // 2. get access_token needed for exchanging link_token
 // 3. hit "/link/token/create " to obtain link_token.
@@ -9,50 +10,49 @@ import { BODY_LIMITS, readJsonObject } from "../lib/requestBody";
 
 // TODO: add webhook on production
 
-import { grabUser } from "@/lib/getUser";
-import { createClient } from "@/lib/supabase/server";
+import { ApiAuthError, requireApiUser } from "@/lib/auth/requireApiUser";
 import { NextRequest, NextResponse } from "next/server";
+import { unstable_rethrow } from "next/navigation";
 import { CountryCode } from "plaid";
 import { createPlaidClient } from "../lib/plaid.helper";
 import { createServerRoleClient } from "@/lib/supabase/server-role";
 
 async function handlePost(req: NextRequest) {
-  const { supabase, user } = await preparation(async () => {
-      const supabase = await createClient();
-      const user = await grabUser(supabase);
-      return { supabase, user };
-    });
-
-  // get hold of plaid item id user intends to add account to
-  const { plaidItemUuid } = await readJsonObject(req, BODY_LIMITS.id);
-
-  if (typeof plaidItemUuid !== "string" || plaidItemUuid === "") {
-    return NextResponse.json(
-      { error: "plaid item is not provided" },
-      { status: 400 },
-    );
-  }
-
-  // fetch plaid id
-  const { data: plaidItem, error: plaidError } = await preparation(() => supabase
-    .from("plaid_items")
-    .select("id")
-    .eq("user_id", user.id)
-    .eq("id", plaidItemUuid)
-    .retry(false).single());
-
-  if (!plaidItem || plaidError) {
-    logPlaidError("add_account", plaidError);
-    return NextResponse.json(
-      { error: "Failed to fetch palid item" },
-      { status: 500 },
-    );
-  }
-
-  // fetch access_token
-  const serverSupabase = createServerRoleClient();
-
+  // Set when the Link Token request is handed to the SDK. Only a timeout of a
+  // dispatched request is a provider timeout; before it nothing was requested.
+  let providerDispatched = false;
   try {
+    const { supabase, user } = await requireApiUser();
+
+    // get hold of plaid item id user intends to add account to
+    const { plaidItemUuid } = await readJsonObject(req, BODY_LIMITS.id);
+
+    if (typeof plaidItemUuid !== "string" || plaidItemUuid === "") {
+      return NextResponse.json(
+        { error: "plaid item is not provided" },
+        { status: 400 },
+      );
+    }
+
+    // fetch plaid id
+    const { data: plaidItem, error: plaidError } = await preparation(() => supabase
+      .from("plaid_items")
+      .select("id")
+      .eq("user_id", user.id)
+      .eq("id", plaidItemUuid)
+      .retry(false).single());
+
+    if (!plaidItem || plaidError) {
+      logPlaidError("add_account", plaidError);
+      return NextResponse.json(
+        { error: "Failed to fetch palid item" },
+        { status: 500 },
+      );
+    }
+
+    // fetch access_token
+    const serverSupabase = createServerRoleClient();
+
     const { data: accessToken, error: secretError } = await preparation(() => serverSupabase
       .from("plaid_item_secrets")
       .select("access_token")
@@ -81,17 +81,38 @@ async function handlePost(req: NextRequest) {
 
     const client = createPlaidClient();
 
-    const linkTokenResponse = providerRequest((options) => client.linkTokenCreate(configs, options));
+    const linkTokenResponse = await providerRequest((options) => {
+      providerDispatched = true;
+      return client.linkTokenCreate(configs, options);
+    });
     return NextResponse.json(
-      { ok: true, link_token: (await linkTokenResponse).data.link_token },
+      { ok: true, link_token: linkTokenResponse.data.link_token },
       { status: 200 },
     );
   } catch (e) {
-    logPlaidError("add_account", e);
+    unstable_rethrow(e);
+    const bodyFailure = requestBodyFailure(e);
+    if (bodyFailure) return bodyFailure;
 
-    return NextResponse.json(
-      { error: "Failed to refresh accounts" },
-      { status: 500 },
+    // 1. Authentication failure: nothing else was attempted.
+    if (e instanceof ApiAuthError) {
+      logPlaidError("authenticate", e.cause);
+      return errorResponse(e.failure, {
+        error: e.failure.code === "UNAUTHENTICATED" ? "User is not authenticated" : "Failed to fetch user",
+      });
+    }
+    logPlaidError("add_account", e);
+    const legacy = { error: "Failed to refresh accounts" };
+
+    // 2. A dispatched Link Token request timed out: retry means requesting a
+    // fresh Link Token (no public token is involved).
+    if (providerDispatched && e instanceof DeadlineError && e.code === "PROVIDER_TIMEOUT") {
+      return errorResponse({ code: "PROVIDER_TIMEOUT", action: "retry", outcome: "unknown" }, legacy);
+    }
+    // 3. Anything else. Before dispatch no Link Token was requested.
+    return errorResponse(
+      { code: "INTERNAL_ERROR", action: "none", ...(providerDispatched ? {} : { outcome: "not_applied" as const }) },
+      legacy,
     );
   }
 }

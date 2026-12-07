@@ -180,7 +180,7 @@ async function getDashboardAccounts(
     subtype: string | null;
     is_active: boolean;
     mask: string | null;
-    plaid_item: { institution_name: string | null } | null;
+    plaid_item: { id: string | null; institution_name: string | null } | null;
   };
 
   const { data: accountsData, error: accountsError } = await supabase
@@ -206,6 +206,7 @@ async function getDashboardAccounts(
     mask: account.mask,
     isActive: account.is_active,
     institutionName: account.plaid_item?.institution_name ?? null,
+    plaidItemId: account.plaid_item?.id ?? null,
   }));
 
   return result;

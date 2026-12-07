@@ -1,9 +1,11 @@
-import { preparation, providerRequest } from "@/features/plaid/server/deadline";
+import { DeadlineError, preparation, providerRequest } from "@/features/plaid/server/deadline";
 import { logPlaidError } from "@/features/plaid/server/errors";
 import { withPlaidErrorBoundary } from "../lib/error-boundary";
 import { BODY_LIMITS, readJsonObject, requestBodyFailure } from "../lib/requestBody";
-import { createClient } from "@/lib/supabase/server";
+import { errorResponse } from "../lib/errorResponse";
+import { ApiAuthError, requireApiUser } from "@/lib/auth/requireApiUser";
 import { NextRequest, NextResponse } from "next/server";
+import { unstable_rethrow } from "next/navigation";
 import { CountryCode } from "plaid";
 import { createPlaidClient } from "../lib/plaid.helper";
 import { createServerRoleClient } from "@/lib/supabase/server-role";
@@ -12,31 +14,15 @@ const plaidClientId = process.env.PLAID_CLIENT_ID;
 const plaidSecret = process.env.PLAID_SECRET;
 
 async function handlePost(request: NextRequest) {
-  const { supabase, auth } = await preparation(async () => {
-      const supabase = await createClient();
-      return { supabase, auth: await supabase.auth.getUser() };
-    });
-    const { data: { user }, error } = auth;
-
-  if (error) {
-    return NextResponse.json(
-      { error: "Failed to find a user" },
-      { status: 401 },
-    );
-  }
-
-  if (!user) {
-    return NextResponse.json(
-      { error: "User is not authenticated" },
-      { status: 401 },
-    );
-  }
-
+  // Set when the Link Token request is handed to the SDK (see add-account).
+  let providerDispatched = false;
   try {
+    const { supabase, user } = await requireApiUser();
+
     if (!plaidClientId || !plaidSecret) {
-      return NextResponse.json(
+      return errorResponse(
+        { code: "INTERNAL_ERROR", action: "none", outcome: "not_applied" },
         { error: "Missing plaid credential" },
-        { status: 500 },
       );
     }
 
@@ -60,13 +46,12 @@ async function handlePost(request: NextRequest) {
       );
     }
 
+    // A revoked Item cannot be repaired by an update-mode Link session: no
+    // secret lookup, no provider request, and no reconnect recommendation.
     if (plaidItem.status === "revoked") {
-      return NextResponse.json(
-        {
-          error: "ITEM_REVOKED",
-          message: "This bank connection has been disconnected.",
-        },
-        { status: 409 },
+      return errorResponse(
+        { code: "ITEM_REVOKED", action: "check_status", outcome: "not_applied" },
+        { error: "ITEM_REVOKED" },
       );
     }
 
@@ -97,18 +82,37 @@ async function handlePost(request: NextRequest) {
       access_token: accessToken.access_token,
     };
 
-    const linkTokenResponse = await providerRequest((options) => client.linkTokenCreate(linkTokenRequest, options));
+    const linkTokenResponse = await providerRequest((options) => {
+      providerDispatched = true;
+      return client.linkTokenCreate(linkTokenRequest, options);
+    });
     return NextResponse.json(
       { link_token: linkTokenResponse.data.link_token },
       { status: 200 },
     );
   } catch (e) {
+    unstable_rethrow(e);
     const bodyFailure = requestBodyFailure(e);
     if (bodyFailure) return bodyFailure;
+
+    // 1. Authentication failure: nothing else was attempted.
+    if (e instanceof ApiAuthError) {
+      logPlaidError("authenticate", e.cause);
+      return errorResponse(e.failure, {
+        error: e.failure.code === "UNAUTHENTICATED" ? "User is not authenticated" : "Failed to find a user",
+      });
+    }
     logPlaidError("update_link_token", e);
-    return NextResponse.json(
-      { error: "Failed to create update link token" },
-      { status: 500 },
+    const legacy = { error: "Failed to create update link token" };
+
+    // 2. A dispatched Link Token request timed out: retry requests a fresh token.
+    if (providerDispatched && e instanceof DeadlineError && e.code === "PROVIDER_TIMEOUT") {
+      return errorResponse({ code: "PROVIDER_TIMEOUT", action: "retry", outcome: "unknown" }, legacy);
+    }
+    // 3. Anything else. Before dispatch no Link Token was requested.
+    return errorResponse(
+      { code: "INTERNAL_ERROR", action: "none", ...(providerDispatched ? {} : { outcome: "not_applied" as const }) },
+      legacy,
     );
   }
 }
