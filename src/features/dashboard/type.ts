@@ -34,6 +34,8 @@ export type DashboardAccount = {
   subtype: string | null;
   mask: string | null;
   institutionName: string | null;
+  /** plaid_items.id; used to label per-bank Sync All results. */
+  plaidItemId: string | null;
   isActive: boolean;
 };
 

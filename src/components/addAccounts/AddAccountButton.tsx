@@ -1,11 +1,22 @@
 "use client";
 
+import Link from "next/link";
 import { useRouter } from "next/navigation";
 
 import { useEffect, useRef, useState } from "react";
 import { usePlaidLink } from "react-plaid-link";
 import { toast } from "sonner";
 import Spinner from "../common/Spinner";
+import {
+  jsonPost,
+  readLinkToken,
+  requestPlaid,
+} from "@/features/plaid/client/response";
+import {
+  LOGIN_PATH,
+  presentLinkTokenFailure,
+  presentRefreshAccounts,
+} from "@/features/plaid/client/presentation";
 
 type Props = { plaidItemUuid: string | null };
 
@@ -19,7 +30,9 @@ function AddAccountButton({ plaidItemUuid }: Props) {
   const [linkToken, setLinkToken] = useState<string | null>(null);
   const [frontError, setFrontError] = useState<string | null>(null);
   const [status, setStatus] = useState<AddAccountStatus>("idle");
-  const [recovery, setRecovery] = useState<"dashboard" | "repair" | null>(null);
+  const [recovery, setRecovery] = useState<
+    "dashboard" | "repair" | "sign_in" | null
+  >(null);
   // State disables the UI; the ref also guards clicks before React re-renders.
   const requestStage = useRef<"idle" | "link" | "sync">("idle");
 
@@ -27,32 +40,25 @@ function AddAccountButton({ plaidItemUuid }: Props) {
 
   async function obtainLinkToken() {
     requestStage.current = "link";
-    try {
-      setStatus("preparing_link");
-      const res = await fetch("/api/plaid/add-account", {
-        method: "POST",
-        body: JSON.stringify({ plaidItemUuid: plaidItemUuid }),
-        headers: { "Content-Type": "application/json" },
-      });
-
-      const data = await res.json();
-
-      if (!res.ok) {
-        setFrontError(data.error ?? "Failed to obtain link token");
-        toast.error("Failed to obtain link token");
-        setStatus("idle");
-        requestStage.current = "idle";
-        return;
-      }
-
-      setLinkToken(data.link_token);
+    setStatus("preparing_link");
+    // A Link Token creates no financial state: a later click may request a fresh one.
+    const result = readLinkToken(
+      await requestPlaid("/api/plaid/add-account", jsonPost({ plaidItemUuid })),
+    );
+    if (result.kind === "token") {
+      setLinkToken(result.token);
       setStatus("adding_account");
-    } catch (e) {
-      console.error("Failed to obtain link token", e);
-      setFrontError("Failed to obtain link token");
-      setStatus("idle");
-      requestStage.current = "idle";
+      return;
     }
+    const failure = presentLinkTokenFailure(
+      result.failure,
+      "Failed to obtain link token",
+    );
+    setFrontError(failure.message);
+    if (failure.recovery === "sign_in") setRecovery("sign_in");
+    toast.error("Failed to obtain link token");
+    setStatus("idle");
+    requestStage.current = "idle";
   }
 
   const { open, ready, error } = usePlaidLink({
@@ -63,56 +69,24 @@ function AddAccountButton({ plaidItemUuid }: Props) {
       try {
         setFrontError(null);
         setStatus("syncing");
-        const res = await fetch("/api/plaid/refresh-accounts", {
-          method: "POST",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ plaidItemUuid }),
-        });
-        const data = await res.json();
-        const accountsSucceeded =
-          data.accountRefreshSucceeded === true &&
-          data.accountRefreshStatus === "succeeded";
-        if (accountsSucceeded || data.error === "ITEM_LOGIN_REQUIRED") {
-          // Reflect committed balances and the existing connection repair control.
+        // The body is read before the status: a non-2xx can carry committed accounts.
+        const result = presentRefreshAccounts(
+          await requestPlaid(
+            "/api/plaid/refresh-accounts",
+            jsonPost({ plaidItemUuid }),
+          ),
+        );
+        if (result.kind === "success") {
           router.refresh();
-        }
-
-        if (res.ok && accountsSucceeded && data.transactionSyncStatus === "synced") {
-          toast.success(
-            `${data.addedCount} added, ${data.removedCount} removed, ${data.modifiedCount} modified`,
-          );
+          toast.success(result.message);
           return;
         }
-
-        let message: string;
-        if (data.accountRefreshStatus === "unconfirmed") {
-          setRecovery("dashboard");
-          message = "Account refresh outcome is unconfirmed. Check your dashboard before trying again.";
-        } else if (data.transactionSyncStatus === "unconfirmed" || data.error === "TRANSACTION_SYNC_OUTCOME_UNCONFIRMED") {
-          setRecovery("dashboard");
-          message = `${accountsSucceeded ? "Accounts were updated, but the transaction" : "Transaction"} sync outcome is unconfirmed. Check your dashboard.`;
-        } else if (data.error === "ITEM_LOGIN_REQUIRED") {
-          setRecovery("repair");
-          message = `${accountsSucceeded ? "Accounts were updated. " : ""}Your bank connection needs attention. Use Update bank connection on the Accounts page.`;
-        } else if (data.error === "SYNC_BUSY" || data.transactionSyncStatus === "busy") {
-          message = "A sync is already in progress. Check your dashboard shortly.";
-        } else if (data.error === "SYNC_SUPERSEDED") {
-          message = `${accountsSucceeded ? "Accounts were updated. " : ""}This sync was superseded. Check your dashboard for the latest state.`;
-        } else if (accountsSucceeded) {
-          message = "Accounts were updated, but transaction sync did not complete. Check your dashboard.";
-        } else if (data.accountRefreshStatus === "not_completed" && data.accountRefreshSucceeded === false) {
-          message = "Accounts could not be refreshed. Please check your bank connection.";
-        } else {
-          setRecovery("dashboard");
-          message = "Account refresh outcome is unconfirmed. Check your dashboard before trying again.";
-        }
-        setFrontError(message);
-        toast.info(message);
-      } catch {
-        setRecovery("dashboard");
-        const message = "Account refresh outcome is unconfirmed. Check your dashboard before trying again.";
-        setFrontError(message);
-        toast.info(message);
+        // Reflect committed balances and the existing connection repair control.
+        if (result.refresh) router.refresh();
+        // No automatic retry and no new account-selection flow: recovery is a choice.
+        if (result.recovery) setRecovery(result.recovery);
+        setFrontError(result.message);
+        toast.info(result.message);
       } finally {
         setStatus("idle");
         setLinkToken(null);
@@ -122,7 +96,8 @@ function AddAccountButton({ plaidItemUuid }: Props) {
     onExit: (err) => {
       if (requestStage.current === "sync") return;
       if (err) {
-        console.error(err);
+        // Only a fixed line: Link's error object can carry provider diagnostics.
+        console.error("Plaid Link exited with an error");
         setFrontError("Something went wrong while opening your account modal");
       }
       setStatus("idle");
@@ -131,7 +106,8 @@ function AddAccountButton({ plaidItemUuid }: Props) {
     },
   });
 
-  const disabled = status !== "idle" || !!frontError || !!error || recovery !== null;
+  const disabled =
+    status !== "idle" || !!frontError || !!error || recovery !== null;
 
   function handleClick() {
     if (disabled || requestStage.current !== "idle") return;
@@ -155,19 +131,37 @@ function AddAccountButton({ plaidItemUuid }: Props) {
   return (
     <div>
       {(frontError || error) && (
-        <div className="rounded-xl bg-tertiary border border-tertiary/30 p-4 text-sm text-on-tertiary absolute top-13" role="status">
+        <div
+          className="rounded-xl bg-tertiary border border-tertiary/30 p-4 text-sm text-on-tertiary absolute top-13"
+          role="status"
+        >
           <p className="font-semibold">Account refresh</p>
-          <p>{frontError ?? "Bank link could not load. Check your dashboard and reload this page before trying again."}</p>
-          {recovery || error ? (
+          <p>
+            {frontError ??
+              "Bank link could not load. Check your dashboard and reload this page before trying again."}
+          </p>
+          {recovery === "sign_in" ? (
+            <Link href={LOGIN_PATH} className="underline">
+              Sign in
+            </Link>
+          ) : recovery || error ? (
             <button
               type="button"
               className="underline"
-              onClick={() => router.push(recovery === "repair" ? "/accounts" : "/dashboard")}
+              onClick={() =>
+                router.push(recovery === "repair" ? "/accounts" : "/dashboard")
+              }
             >
-              {recovery === "repair" ? "Review bank connection" : "Check dashboard"}
+              {recovery === "repair"
+                ? "Review bank connection"
+                : "Check dashboard"}
             </button>
           ) : (
-            <button type="button" className="underline" onClick={() => setFrontError(null)}>
+            <button
+              type="button"
+              className="underline"
+              onClick={() => setFrontError(null)}
+            >
               Dismiss
             </button>
           )}
@@ -176,13 +170,21 @@ function AddAccountButton({ plaidItemUuid }: Props) {
       <div className="flex gap-2 items-center">
         {status !== "idle" && <Spinner />}
         <button
-          className={disabled ? "btn-secondary my-3 cursor-not-allowed" : "btn-primary my-3"}
+          className={
+            disabled
+              ? "btn-secondary my-3 cursor-not-allowed"
+              : "btn-primary my-3"
+          }
           onClick={handleClick}
           disabled={disabled}
         >
-          {status === "preparing_link" ? "Preparing Link..."
-            : status === "adding_account" ? "Adding Account..."
-              : status === "syncing" ? "Syncing..." : "Add Account"}
+          {status === "preparing_link"
+            ? "Preparing Link..."
+            : status === "adding_account"
+              ? "Adding Account..."
+              : status === "syncing"
+                ? "Syncing..."
+                : "Add Account"}
         </button>
       </div>
     </div>

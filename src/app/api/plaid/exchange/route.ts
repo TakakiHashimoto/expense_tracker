@@ -1,28 +1,39 @@
-import { preparation, providerRequest, admitCommit, admitExchange, LIMITS } from "@/features/plaid/server/deadline";
+import { providerRequest, admitCommit, admitExchange, LIMITS } from "@/features/plaid/server/deadline";
 import { createPlaidClient } from "../lib/plaid.helper";
 import { logPlaidError, isConfirmedExchangeRejection } from "@/features/plaid/server/errors";
 import { withPlaidErrorBoundary } from "../lib/error-boundary";
 import { BODY_LIMITS, readJsonObject, requestBodyFailure } from "../lib/requestBody";
+import { errorResponse } from "../lib/errorResponse";
 import { fetchPlaidAccounts } from "@/features/plaid/server/accounts";
 import { toPlaidAccountPayload } from "@/features/plaid/server/accountPayload";
 import { isConfirmedCommitRejection } from "@/features/plaid/server/rpcCommitOutcome";
-import { grabUser } from "@/lib/getUser";
-import { createClient } from "@/lib/supabase/server";
+import { ApiAuthError, requireApiUser } from "@/lib/auth/requireApiUser";
 import { createServerRoleClient } from "@/lib/supabase/server-role";
 import { NextRequest, NextResponse } from "next/server";
+import { unstable_rethrow } from "next/navigation";
 
 
 const plaidClientId = process.env.PLAID_CLIENT_ID;
 const plaidSecret = process.env.PLAID_SECRET;
 
+/**
+ * The public token may already have been exchanged, so an external Item may
+ * exist even though BankOS has no confirmed record. check_status, never retry:
+ * replaying the same public token cannot establish the earlier outcome.
+ */
 function unconfirmedInitializationResponse() {
-  return NextResponse.json(
-    {
-      error:
-        "Bank connection outcome is unconfirmed. Check your dashboard before reconnecting.",
-      code: "CONNECTION_OUTCOME_UNCONFIRMED",
-    },
-    { status: 503 },
+  return errorResponse(
+    { code: "CONNECTION_OUTCOME_UNCONFIRMED", action: "check_status", outcome: "unknown" },
+    { error: "Bank connection outcome is unconfirmed. Check your dashboard before reconnecting." },
+  );
+}
+
+/** Nothing was exchanged: the exchange callback was never invoked, or Plaid
+ * returned a complete, allowlisted validation rejection. */
+function notExchangedResponse() {
+  return errorResponse(
+    { code: "INTERNAL_ERROR", action: "none", outcome: "not_applied" },
+    { error: "Failed to connect bank account" },
   );
 }
 
@@ -33,19 +44,15 @@ async function handlePost(request: NextRequest) {
   let exchangeSucceeded = false;
   try {
     if (!plaidClientId || !plaidSecret) {
-      return NextResponse.json(
+      return errorResponse(
+        { code: "INTERNAL_ERROR", action: "none", outcome: "not_applied" },
         { error: "Missing Plaid Credentials" },
-        { status: 500 },
       );
     }
 
     // 1. Authenticate user
 
-    const { user } = await preparation(async () => {
-      const supabase = await createClient();
-      const user = await grabUser(supabase);
-      return { user };
-    });
+    const { user } = await requireApiUser();
 
     const { public_token, metadata } = await readJsonObject(request, BODY_LIMITS.exchange) as {
       public_token?: unknown; metadata?: { institution?: { name?: unknown; institution_id?: unknown } | null } | null;
@@ -108,6 +115,7 @@ async function handlePost(request: NextRequest) {
         })
         .retry(false)));
     } catch (cause) {
+      unstable_rethrow(cause);
       logPlaidError("exchange", cause);
 
       return unconfirmedInitializationResponse();
@@ -125,9 +133,12 @@ async function handlePost(request: NextRequest) {
         return unconfirmedInitializationResponse();
       }
 
-      return NextResponse.json(
+      // The database rejected initialization, but the exchange had already
+      // succeeded: the external Item may remain unrepresented in BankOS. No
+      // outcome is claimed for the whole connection and no replay is advised.
+      return errorResponse(
+        { code: "INTERNAL_ERROR", action: "none" },
         { error: "Failed to connect bank account" },
-        { status: 500 },
       );
     }
 
@@ -141,13 +152,11 @@ async function handlePost(request: NextRequest) {
 
     // 8. Handle duplicate connection
 
+    // The exchange itself succeeded, so no "not applied" outcome is claimed.
     if (result.status === "already_connected") {
-      return NextResponse.json(
-        {
-          error: "This bank connection is already connected.",
-          code: "ALREADY_CONNECTED",
-        },
-        { status: 409 },
+      return errorResponse(
+        { code: "ALREADY_CONNECTED", action: "check_status" },
+        { error: "This bank connection is already connected." },
       );
     }
 
@@ -165,18 +174,25 @@ async function handlePost(request: NextRequest) {
 
     return unconfirmedInitializationResponse();
   } catch (error) {
+    unstable_rethrow(error);
     const bodyFailure = requestBodyFailure(error);
     if (bodyFailure) return bodyFailure;
+    // Authentication failed: nothing was exchanged or initialized.
+    if (error instanceof ApiAuthError) {
+      logPlaidError("authenticate", error.cause);
+      return errorResponse(error.failure, {
+        error: error.failure.code === "UNAUTHENTICATED" ? "User is not authenticated" : "Failed to fetch user",
+      });
+    }
     logPlaidError("exchange", error);
     // A returned Plaid validation rejection can confirm exchange failure.
     // Transport loss and later account/init failure cannot justify replay.
     const confirmedRejection = !exchangeSucceeded && isConfirmedExchangeRejection(error);
     if (exchangeInvoked && !confirmedRejection) return unconfirmedInitializationResponse();
 
-    return NextResponse.json(
-      { error: "Failed to connect bank account" },
-      { status: 500 },
-    );
+    // Admission refused before invocation, a pre-exchange failure, or a
+    // confirmed rejection: not a provider timeout, and nothing was exchanged.
+    return notExchangedResponse();
   }
 }
 

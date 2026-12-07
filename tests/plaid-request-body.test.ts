@@ -124,7 +124,8 @@ it.each([
   { name: "update-link-token", run: repair, body: '"text"' },
   { name: "exchange", run: exchange, body: "{" },
 ])("M1 invalid JSON on $name is a sanitized 400 with no downstream dispatch", async ({ run, body }) => {
-  mocks.createClient.mockResolvedValue({ auth: { getUser: async () => ({ data: { user: { id: "user" } }, error: null }) } });
+  // F2.4.3: a valid synthetic UUID, so routes using requireApiUser reach the body reader.
+  mocks.createClient.mockResolvedValue({ auth: { getUser: async () => ({ data: { user: { id: "00000000-0000-4000-8000-0000000000b1" } }, error: null }) } });
   const before = mocks.createClient.mock.calls.length;
   const response = await run(request("fixture", body));
   expect(response.status).toBe(400);
@@ -134,6 +135,8 @@ it.each([
   expect(mocks.createClient.mock.calls.length - before).toBeLessThanOrEqual(1); // Auth only
 });
 it("M1 an exchange body above its limit is rejected before the provider is contacted", async () => {
+  // F2.4.6: exchange authenticates through requireApiUser before the body read.
+  mocks.createClient.mockResolvedValue({ auth: { getUser: async () => ({ data: { user: { id: "00000000-0000-4000-8000-0000000000b1" } }, error: null }) } });
   const response = await exchange(request("exchange", JSON.stringify({ public_token: "p", metadata: { pad: "x".repeat(BODY_LIMITS.exchange) } })));
   expect(response.status).toBe(413);
   expect(mocks.itemPublicTokenExchange).not.toHaveBeenCalled();

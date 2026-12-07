@@ -2,199 +2,189 @@
 
 import Spinner from "@/components/common/Spinner";
 import { RefreshCw, Wrench } from "lucide-react";
+import Link from "next/link";
 import { useRouter } from "next/navigation";
-import { useState } from "react";
+import { useRef, useState } from "react";
 import { usePlaidLink } from "react-plaid-link";
 import { toast } from "sonner";
+import { jsonPost, readLinkToken, requestPlaid } from "@/features/plaid/client/response";
+import {
+  LOGIN_PATH,
+  presentLinkTokenFailure,
+  presentSyncAll,
+  type BatchRow,
+  type BatchSummary,
+} from "@/features/plaid/client/presentation";
 
-type SyncStatus =
-  | "idle"
-  | "syncing"
-  | "success"
-  | "error"
-  | "needs_repair"
-  | "creating_update_link_token"
-  | "ready_to_repair";
+type Props = {
+  /** plaid_items.id -> institution name, from the authorized dashboard data. */
+  institutionNames?: Record<string, string>;
+};
 
-function SyncDashboardButton() {
-  const [updateLinkToken, setUpdateLinkToken] = useState<string | null>(null);
-  const [status, setStatus] = useState<SyncStatus>("idle");
-  const [, setMessage] = useState<string | null>(null);
-  const [repairPlaidItemId, setRepairPlaidItemId] = useState<string | null>(
-    null,
-  );
+/** One explicit state: never "syncing" and "repairing" at once. */
+type SyncState =
+  | { kind: "idle" }
+  | { kind: "syncing" }
+  | { kind: "done"; summary: BatchSummary };
 
-  const isRepairFlow =
-    status === "needs_repair" ||
-    status === "creating_update_link_token" ||
-    status === "ready_to_repair";
+/** Update mode for ONE validated Item; other reconnect rows wait their turn. */
+type RepairState =
+  | { kind: "none" }
+  | { kind: "creating_token"; plaidItemId: string }
+  | { kind: "ready"; plaidItemId: string; token: string }
+  | { kind: "failed"; plaidItemId: string; message: string };
 
+const ROW_STYLE: Record<BatchRow["state"], string> = {
+  synced: "text-primary",
+  partial: "text-tertiary",
+  uncertain: "text-tertiary",
+  busy: "text-on-surface-variant",
+  reconnect: "text-tertiary",
+  not_attempted: "text-on-surface-variant",
+  failed: "text-tertiary",
+  sign_in: "text-tertiary",
+};
+
+function SyncDashboardButton({ institutionNames = {} }: Props) {
+  const [sync, setSync] = useState<SyncState>({ kind: "idle" });
+  const [repair, setRepair] = useState<RepairState>({ kind: "none" });
+  // State disables the UI; the ref also blocks a second click before re-render.
+  const inFlight = useRef(false);
   const router = useRouter();
 
-  function showMessage(
-    nextMessage: string,
-    type: "success" | "error" | "info" | "warning" = "info",
-  ) {
-    setMessage(nextMessage);
-    toast[type](nextMessage);
-  }
-
   async function handleSync() {
+    if (inFlight.current) return;
+    inFlight.current = true;
+    setSync({ kind: "syncing" });
     try {
-      setStatus("syncing");
-      setMessage(null);
-      const res = await fetch("/api/plaid/sync-all", { method: "POST" });
-
-      const data = await res.json();
-      if (!res.ok) {
-        if (data.error === "ITEM_LOGIN_REQUIRED") {
-          setStatus("needs_repair");
-          setRepairPlaidItemId(data.plaidItemId ?? null);
-          showMessage(
-            data.message ?? "Your bank connection needs to be updated.",
-            "warning",
-          );
-          return;
-        }
-        throw new Error(data.error ?? "Failed to sync");
-      }
-
-      setStatus("success");
-      showMessage(
-        `Synced ${data.addedCount} new, ${data.modifiedCount} updated`,
-        "success",
-      );
-      router.refresh();
-    } catch (e) {
-      setStatus("error");
-      showMessage(
-        e instanceof Error ? e.message : "Something went wrong while syncing",
-        "error",
-      );
+      const response = await requestPlaid("/api/plaid/sync-all", { method: "POST" });
+      // The body is classified before the HTTP status: a 409/500/503/504 can
+      // still carry confirmed per-Item persistence.
+      const summary = presentSyncAll(response, institutionNames);
+      setSync({ kind: "done", summary });
+      setRepair({ kind: "none" });
+      toast[summary.tone](summary.headline);
+      // One read-only refresh after confirmed persistence. Never a new sync.
+      if (summary.refresh) router.refresh();
+    } finally {
+      inFlight.current = false;
     }
   }
 
-  async function handleUpdateLinkToken() {
+  async function prepareRepair(plaidItemId: string) {
+    if (inFlight.current) return;
+    inFlight.current = true;
+    setRepair({ kind: "creating_token", plaidItemId });
     try {
-      if (!repairPlaidItemId) {
-        throw new Error("Missing Plaid item id for repair");
+      const result = readLinkToken(await requestPlaid("/api/plaid/update-link-token", jsonPost({ plaid_item_uuid: plaidItemId })));
+      if (result.kind === "token") {
+        setRepair({ kind: "ready", plaidItemId, token: result.token });
+        toast.success("Bank update is ready. Open Plaid to continue.");
+        return;
       }
-
-      setStatus("creating_update_link_token");
-      setMessage(null);
-      const res = await fetch("/api/plaid/update-link-token", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ plaid_item_uuid: repairPlaidItemId }),
-      });
-
-      const data = await res.json();
-
-      if (!res.ok) {
-        throw new Error(data.error ?? "Failed to create update link token");
-      }
-
-      if (!data.link_token) {
-        throw new Error("Update link token was not returned");
-      }
-
-      setUpdateLinkToken(data.link_token);
-      showMessage(
-        "Update link token created. Ready to open Plaid Link.",
-        "success",
-      );
-      setStatus("ready_to_repair");
-    } catch (e) {
-      console.error("Failed to create update link token", e);
-      setStatus("needs_repair");
-      showMessage(
-        e instanceof Error
-          ? e.message
-          : "Something went wrong while preparing bank repair",
-        "error",
-      );
+      const { message } = presentLinkTokenFailure(result.failure, "Could not prepare the bank update. Please try again.");
+      setRepair({ kind: "failed", plaidItemId, message });
+      toast.error(message);
+    } finally {
+      inFlight.current = false;
     }
   }
 
   const { open, ready } = usePlaidLink({
-    token: updateLinkToken,
+    token: repair.kind === "ready" ? repair.token : null,
     onSuccess: async () => {
-      showMessage("Bank connection updated. Syncing transactions...", "info");
+      // Existing callback: a completed update is followed by one user-visible sync.
+      setRepair({ kind: "none" });
+      toast.info("Bank connection updated. Syncing transactions...");
       await handleSync();
     },
     onExit: () => {
-      setStatus("needs_repair");
-      showMessage(
-        "Bank update was cancelled. Your connection still needs repair.",
-        "warning",
-      );
+      setRepair({ kind: "none" });
+      toast.warning("Bank update was cancelled. Your connection still needs repair.");
     },
   });
 
-  function handleOpenPlaidUpdate() {
-    if (!updateLinkToken) {
-      showMessage("Missing update link token. Please try again.", "error");
-      setStatus("needs_repair");
-      return;
-    }
-
+  function handleOpenUpdate() {
     if (!ready) {
-      showMessage(
-        "Plaid Link is still loading. Please try again in a moment.",
-        "info",
-      );
+      toast.info("Plaid Link is still loading. Please try again in a moment.");
       return;
     }
-
     open();
   }
 
-  function handleRepairClick() {
-    if (status === "ready_to_repair") {
-      handleOpenPlaidUpdate();
-      return;
-    }
+  const busy = sync.kind === "syncing" || repair.kind === "creating_token";
+  const summary = sync.kind === "done" ? sync.summary : null;
 
-    handleUpdateLinkToken();
+  function renderRepair(row: BatchRow) {
+    const target = row.reconnectTarget;
+    if (!target) return null;
+    const mine = repair.kind !== "none" && repair.plaidItemId === target;
+    const otherActive = repair.kind !== "none" && repair.kind !== "failed" && !mine;
+    return (
+      <span className="flex flex-col gap-1">
+        <button
+          type="button"
+          className="inline-flex h-8 w-fit items-center gap-2 rounded-xl border border-primary/25 bg-primary/10 px-3 text-xs font-bold text-primary hover:bg-primary/15 disabled:pointer-events-none disabled:opacity-60"
+          onClick={() => (mine && repair.kind === "ready" ? handleOpenUpdate() : prepareRepair(target))}
+          disabled={busy || otherActive}
+        >
+          <Wrench className="h-3.5 w-3.5" />
+          {mine && repair.kind === "creating_token" ? "Preparing update"
+            : mine && repair.kind === "ready" ? `Open Plaid update for ${row.label}`
+              : `Update ${row.label}`}
+        </button>
+        {mine && repair.kind === "failed" && <span className="text-xs">{repair.message}</span>}
+      </span>
+    );
   }
-
-  const isSyncing = status === "syncing";
-
-  const isUpdatingLinkToken = status === "creating_update_link_token";
 
   return (
     <div className="flex flex-col relative shadow-lg rounded-2xl">
-      {!isRepairFlow && (
-        <button
-          className="btn-primary"
-          onClick={handleSync}
-          disabled={isSyncing}
-        >
-          <RefreshCw className={`h-4 w-4 ${isSyncing ? "animate-spin" : ""}`} />
-          {isSyncing ? (
-            <div>
-              <Spinner />
-              Syncing...
-            </div>
-          ) : (
-            "Sync bank"
+      <button className="btn-primary" onClick={handleSync} disabled={busy}>
+        <RefreshCw className={`h-4 w-4 ${sync.kind === "syncing" ? "animate-spin" : ""}`} />
+        {sync.kind === "syncing" ? (
+          <div>
+            <Spinner />
+            Syncing...
+          </div>
+        ) : (
+          "Sync bank"
+        )}
+      </button>
+      {summary && (
+        <div className="mt-2 flex flex-col gap-2 rounded-xl border border-tertiary/30 bg-surface-container-high p-3 text-xs text-on-surface" role="status">
+          <p className="font-semibold">{summary.headline}</p>
+          {summary.rows.length > 0 && (
+            <ul className="flex flex-col gap-2">
+              {summary.rows.map((row) => (
+                <li key={row.plaidItemId} className="flex flex-col gap-1">
+                  <span className={ROW_STYLE[row.state]}>
+                    <span className="font-semibold">{row.label}:</span> {row.detail}
+                  </span>
+                  {renderRepair(row)}
+                </li>
+              ))}
+            </ul>
           )}
-        </button>
-      )}
-      {isRepairFlow && repairPlaidItemId && (
-        <button
-          type="button"
-          className="inline-flex h-9 items-center justify-center gap-2 rounded-xl border border-primary/25 bg-primary/10 px-4 text-xs font-bold text-primary transition-colors hover:border-primary/45 hover:bg-primary/15 disabled:pointer-events-none disabled:opacity-60"
-          onClick={handleRepairClick}
-          disabled={isUpdatingLinkToken}
-        >
-          <Wrench className="h-3.5 w-3.5" />
-          {status === "creating_update_link_token"
-            ? "Preparing update link token"
-            : status === "ready_to_repair"
-              ? "Open Plaid update"
-              : "Update bank connection"}
-        </button>
+          {summary.uncertain && (
+            <p>
+              Some results could not be confirmed. A refresh shows the latest saved data but may not settle every result.{" "}
+              <button type="button" className="underline" onClick={() => router.refresh()}>
+                Refresh dashboard
+              </button>
+            </p>
+          )}
+          {summary.signIn && (
+            <Link href={LOGIN_PATH} className="underline">
+              Sign in
+            </Link>
+          )}
+          {!busy && (
+            <button type="button" className="w-fit underline" onClick={() => { setSync({ kind: "idle" }); setRepair({ kind: "none" }); }}>
+              Dismiss
+            </button>
+          )}
+        </div>
       )}
     </div>
   );

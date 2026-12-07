@@ -4,7 +4,8 @@ import { expect, it } from "vitest";
 
 const root = resolve(import.meta.dirname, "..");
 const domain = readdirSync(resolve(root, "src/features/plaid/server"))
-  .filter((name) => name.endsWith(".ts"))
+  // Source modules only: co-located Vitest files (F2) are not server code.
+  .filter((name) => name.endsWith(".ts") && !name.endsWith(".test.ts"))
   .map((name) => `src/features/plaid/server/${name}`);
 
 it.each([

@@ -21,7 +21,11 @@ it("D31 bounds the pre-handler Plaid Auth wait and returns a sanitized retryable
   await vi.advanceTimersByTimeAsync(4000);
   const response = await pending;
   expect(response.status).toBe(503);
-  expect(await response.json()).toEqual({ error: "Bank authentication temporarily unavailable" });
+  // F2.4.6: legacy error kept; the shared contract fields are additive.
+  expect(await response.json()).toEqual({
+    error: "Bank authentication temporarily unavailable", code: "AUTH_UNAVAILABLE",
+    message: "Authentication is temporarily unavailable.", action: "retry", outcome: "not_applied",
+  });
   expect(response.headers.get("x-middleware-next")).toBeNull();
   expect(vi.getTimerCount()).toBe(0);
 });

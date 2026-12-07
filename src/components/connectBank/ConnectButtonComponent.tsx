@@ -1,261 +1,314 @@
 "use client";
 
 import { Landmark } from "lucide-react";
+import Link from "next/link";
 import Spinner from "../common/Spinner";
 import { usePlaidLink } from "react-plaid-link";
-import getErrorMessage from "@/lib/formatError";
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { useRouter } from "next/navigation";
+import {
+  classifyExchange,
+  jsonPost,
+  readLinkToken,
+  requestPlaid,
+} from "@/features/plaid/client/response";
+import {
+  LOGIN_PATH,
+  failureMessage,
+  needsSignIn,
+  presentItemSync,
+  presentLinkTokenFailure,
+} from "@/features/plaid/client/presentation";
 
-type ConnectStatus =
-  | "loading_link_token"
-  | "ready"
-  | "opening_plaid"
-  | "exchanging"
-  | "syncing"
-  | "success"
-  | "connect_unconfirmed"
-  | "connect_error"
-  | "sync_error";
+const UNCONFIRMED =
+  "Bank connection outcome is unconfirmed. Check your dashboard before reconnecting.";
+
+/**
+ * Three operations, kept apart: Link Token generation, public-token Exchange,
+ * and the first transaction sync. Only Link Token generation is ever repeated
+ * by this component, and only on a click; the public token is never resent.
+ */
+type ConnectState =
+  | { kind: "loading_link_token" }
+  | {
+      kind: "link_token_failed";
+      message: string;
+      recovery: "sign_in" | "fresh_token" | "check_status";
+    }
+  | { kind: "ready" }
+  | { kind: "opening_plaid" }
+  | { kind: "link_exit_error" }
+  | { kind: "exchanging" }
+  // Established by a validated pre-exchange response: nothing was exchanged.
+  | {
+      kind: "connect_not_applied";
+      message: string;
+      recovery: "sign_in" | "fresh_token";
+    }
+  // Anything else: an external Item may exist. Reconnecting stays blocked.
+  | { kind: "connect_unconfirmed" }
+  | { kind: "syncing"; plaidItemUuid: string }
+  // The connection is confirmed; only its first sync is incomplete.
+  | {
+      kind: "sync_incomplete";
+      plaidItemUuid: string;
+      message: string;
+      recovery: "retry" | "sign_in" | "repair" | "check_status";
+    }
+  | { kind: "success" };
 
 function ConnectButtonComponent({ title }: { title: string }) {
   const [linkToken, setLinkToken] = useState<string | null>(null);
-  const [status, setStatus] = useState<ConnectStatus>("loading_link_token");
-  const [frontError, setFrontError] = useState<string | null>(null);
-  const [plaidItemUuid, setPlaidItemUuid] = useState<string | null>(null);
-
-  const isBusy =
-    status === "loading_link_token" ||
-    status === "opening_plaid" ||
-    status === "exchanging" ||
-    status === "syncing";
+  const [state, setState] = useState<ConnectState>({
+    kind: "loading_link_token",
+  });
+  // Blocks re-entry (double clicks, StrictMode effects) before React re-renders.
+  const inFlight = useRef(false);
 
   const router = useRouter();
 
-  useEffect(() => {
-    async function linkTokenRequest() {
-      try {
-        // set the status first
-        setStatus("loading_link_token");
-        setFrontError(null);
-
-        const res = await fetch(`/api/plaid/link-token`, { method: "POST" });
-
-        const data = await res.json();
-        if (!res.ok) {
-          throw new Error(getErrorMessage(data, "Failed to get link_token"));
-        }
-
-        const { link_token } = data;
-        if (!link_token) {
-          throw new Error("Bank connection setup failed. Try again.");
-        }
-
-        setLinkToken(link_token);
-        setStatus("ready");
-      } catch (e) {
-        console.error("Failed to request Plaid link token", e);
-        setStatus("connect_error");
-        setFrontError(
-          e instanceof Error
-            ? e.message
-            : "Could not start bank connection. Please try again",
-        );
+  async function requestLinkToken() {
+    if (inFlight.current) return;
+    inFlight.current = true;
+    try {
+      setState({ kind: "loading_link_token" });
+      setLinkToken(null);
+      const result = readLinkToken(
+        await requestPlaid("/api/plaid/link-token", { method: "POST" }),
+      );
+      if (result.kind === "token") {
+        setLinkToken(result.token);
+        setState({ kind: "ready" });
+        return;
       }
+      setState({
+        kind: "link_token_failed",
+        ...presentLinkTokenFailure(
+          result.failure,
+          "Could not start bank connection. Please try again.",
+        ),
+      });
+    } finally {
+      inFlight.current = false;
     }
-    linkTokenRequest();
+  }
+
+  // One request on mount. Later requests only follow an explicit click.
+  useEffect(() => {
+    void requestLinkToken();
   }, []);
+
+  async function syncConnectedItem(plaidItemUuid: string) {
+    setState({ kind: "syncing", plaidItemUuid });
+    const result = presentItemSync(
+      await requestPlaid(
+        "/api/plaid/sync-transactions",
+        jsonPost({ plaid_item_uuid: plaidItemUuid }),
+      ),
+    );
+    if (result.synced) {
+      setState({ kind: "success" });
+      router.push("/dashboard");
+      router.refresh();
+      return;
+    }
+    // Persisted progress is shown now; the connection itself stays successful.
+    if (result.persisted) router.refresh();
+    setState({
+      kind: "sync_incomplete",
+      plaidItemUuid,
+      message: `Your bank was connected successfully, but the first transaction sync did not complete. ${result.message}`,
+      recovery:
+        result.recovery === "sign_in" || result.recovery === "repair"
+          ? result.recovery
+          : result.recovery === "check_status"
+            ? "check_status"
+            : "retry",
+    });
+  }
 
   const { open, ready } = usePlaidLink({
     token: linkToken ?? "",
 
     onExit: (err) => {
       if (err) {
-        console.error("Exiting open link failed", err);
-        setStatus("connect_error");
-        setFrontError("Bank connection was closed before completion.");
+        setState({ kind: "link_exit_error" });
         return;
       }
-
-      setStatus("ready");
-      setFrontError(null);
+      setState({ kind: "ready" });
     },
 
     onSuccess: async (public_token, metadata) => {
-      // send public_token to a server
-      const passData = { public_token, metadata };
-      let connectedPlaidUuid: string | null = null;
-      let exchangeRejected = false;
-
-      // change the public token to access token request for server
+      if (inFlight.current) return;
+      inFlight.current = true;
       try {
-        setFrontError(null);
-        setStatus("exchanging");
-        // connecting bank phase
-        const res = await fetch(`/api/plaid/exchange`, {
-          method: "POST",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify(passData),
-        });
-
-        const data = await res.json();
-
-        if (res.status === 409 && data?.code === "ALREADY_CONNECTED") {
-          setStatus("success");
+        setState({ kind: "exchanging" });
+        const exchange = classifyExchange(
+          await requestPlaid(
+            "/api/plaid/exchange",
+            jsonPost({ public_token, metadata }),
+          ),
+        );
+        if (exchange.kind === "already_connected") {
+          setState({ kind: "success" });
           router.push("/dashboard");
           return;
         }
-
-        // A gateway can return a JSON 5xx without the application's error code.
-        // It cannot prove that initialization rolled back.
-        if (res.status === 409 || data?.code === "CONNECTION_OUTCOME_UNCONFIRMED" || res.status >= 500) {
-          setStatus("connect_unconfirmed");
-          setFrontError("Bank connection outcome is unconfirmed. Check your dashboard before reconnecting.");
+        if (exchange.kind === "unconfirmed") {
+          setState({ kind: "connect_unconfirmed" });
           return;
         }
-
-        if (!res.ok) {
-          exchangeRejected = true;
-          throw new Error(
-            getErrorMessage(data, "Failed to exchange access-token"),
+        if (exchange.kind === "not_applied") {
+          // This public token is spent either way: recovery is a new Link session.
+          setLinkToken(null);
+          setState(
+            needsSignIn(exchange.failure)
+              ? {
+                  kind: "connect_not_applied",
+                  message: failureMessage(exchange.failure, ""),
+                  recovery: "sign_in",
+                }
+              : {
+                  kind: "connect_not_applied",
+                  recovery: "fresh_token",
+                  message: `${failureMessage(exchange.failure, "Failed to connect your bank.")} No bank connection was created.`,
+                },
           );
+          return;
         }
-
-        const { plaid_item_uuid } = data; // This is plaid_items internal DB id
-        if (!plaid_item_uuid) {
-          throw new Error("plaid item uuid not found");
-        }
-
-        connectedPlaidUuid = plaid_item_uuid;
-
-        // exchanging public_token with access_teken is done here and move onto syncing part
-        setPlaidItemUuid(plaid_item_uuid);
-      } catch (e) {
-        setStatus(exchangeRejected ? "connect_error" : "connect_unconfirmed");
-        setFrontError(
-          !exchangeRejected
-            ? "Bank connection outcome is unconfirmed. Check your dashboard before reconnecting."
-            : e instanceof Error
-            ? e.message
-            : "Failed to connect your bank. Please try again",
-        );
-        return;
-      }
-
-      // syncing bank phase
-      try {
-        setStatus("syncing");
-        const syncRes = await fetch(`/api/plaid/sync-transactions`, {
-          method: "POST",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ plaid_item_uuid: connectedPlaidUuid }),
-        });
-
-        if (!syncRes.ok) {
-          const errorBody = await syncRes.json().catch(() => null);
-          console.error(`Sync failed: ${errorBody}`);
-          throw new Error(
-            "Your bank was successfully connected, but syncing transaction failed.",
-          );
-        }
-
-        setStatus("success");
-        router.push("/dashboard");
-        router.refresh();
-      } catch (e) {
-        // if above failed, what should I do?
-        console.error("Transaction sync failed", e);
-        setStatus("sync_error");
-        setFrontError(
-          e instanceof Error
-            ? e.message
-            : "Your bank was successfully connected, but syncing transaction failed.",
-        );
+        await syncConnectedItem(exchange.plaidItemUuid);
+      } finally {
+        inFlight.current = false;
       }
     },
   });
 
-  // This is for opening the plaid modal
   function handleClick() {
-    if (!ready) return;
-    setFrontError(null);
-    setStatus("opening_plaid");
+    if (!ready || (state.kind !== "ready" && state.kind !== "link_exit_error"))
+      return;
+    setState({ kind: "opening_plaid" });
     open();
   }
 
   async function retrySync() {
-    if (!plaidItemUuid) {
-      setStatus("connect_error");
-      setFrontError("Bank connect id is missing. Connect your bank again");
-      return;
-    }
-
+    if (state.kind !== "sync_incomplete" || inFlight.current) return;
+    inFlight.current = true;
     try {
-      setStatus("syncing");
-      const syncRes = await fetch(`/api/plaid/sync-transactions`, {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ plaid_item_uuid: plaidItemUuid }),
-      });
-
-      if (!syncRes.ok) {
-        const errorBody = await syncRes.json().catch(() => null);
-        console.error(`Retry Sync failed: ${errorBody}`);
-        throw new Error(
-          "Transaction Sync failed again. Please re-try in a moment",
-        );
-      }
-
-      setStatus("success");
-      router.push("/dashboard");
-      router.refresh();
-    } catch (e) {
-      // if above failed, what should I do?
-      console.error(`Plaid connect flow failed: ${e}`);
-      setStatus("sync_error");
-      setFrontError(
-        e instanceof Error ? e.message : "syncing transaction failed again.",
-      );
+      // A fresh sync: the backend takes a new lease and its authoritative cursor.
+      await syncConnectedItem(state.plaidItemUuid);
+    } finally {
+      inFlight.current = false;
     }
   }
+
+  const isBusy =
+    state.kind === "loading_link_token" ||
+    state.kind === "opening_plaid" ||
+    state.kind === "exchanging" ||
+    state.kind === "syncing";
+
+  const frontError =
+    state.kind === "link_token_failed" ||
+    state.kind === "connect_not_applied" ||
+    state.kind === "sync_incomplete"
+      ? state.message
+      : state.kind === "connect_unconfirmed"
+        ? UNCONFIRMED
+        : state.kind === "link_exit_error"
+          ? "Bank connection was closed before completion."
+          : null;
+
+  const recovery =
+    state.kind === "link_token_failed" ||
+    state.kind === "connect_not_applied" ||
+    state.kind === "sync_incomplete"
+      ? state.recovery
+      : state.kind === "connect_unconfirmed"
+        ? "check_status"
+        : null;
+
   return (
     <div className="flex flex-col gap-6 relative shadow-lg rounded-2xl">
       <button
         className="btn-primary shadow-lg"
         onClick={handleClick}
-        disabled={!ready || isBusy || status === "connect_unconfirmed"}
+        disabled={
+          !ready ||
+          !linkToken ||
+          (state.kind !== "ready" && state.kind !== "link_exit_error")
+        }
       >
         {isBusy && <Spinner />}
-        {status === "loading_link_token" && "Preparing connection..."}
-        {status === "opening_plaid" && "Opening Plaid..."}
-        {status === "exchanging" && "Connecting bank..."}
-        {status === "syncing" && "Syncing transactions..."}
+        {state.kind === "loading_link_token" && "Preparing connection..."}
+        {state.kind === "opening_plaid" && "Opening Plaid..."}
+        {state.kind === "exchanging" && "Connecting bank..."}
+        {state.kind === "syncing" && "Syncing transactions..."}
 
         {!isBusy && `${title}`}
 
         {!isBusy && <Landmark />}
       </button>
       {frontError && (
-        <div className="rounded-xl bg-tertiary border border-tertiary/30 p-4 text-sm text-on-tertiary absolute top-13 ">
-          <p className="font-semibold">{status === "connect_unconfirmed" ? "Check connection status" : "Something went wrong"}</p>
+        <div
+          className="rounded-xl bg-tertiary border border-tertiary/30 p-4 text-sm text-on-tertiary absolute top-13 "
+          role="status"
+        >
+          <p className="font-semibold">
+            {state.kind === "connect_unconfirmed"
+              ? "Check connection status"
+              : state.kind === "sync_incomplete"
+                ? "Bank connected"
+                : "Something went wrong"}
+          </p>
           <p>{frontError}</p>
-          {status === "connect_unconfirmed" && (
-            <button type="button" className="underline" onClick={() => router.push("/dashboard")}>
+          {recovery === "check_status" && (
+            <button
+              type="button"
+              className="underline"
+              onClick={() => router.push("/dashboard")}
+            >
               Check dashboard
+            </button>
+          )}
+          {recovery === "sign_in" && (
+            <Link href={LOGIN_PATH} className="underline">
+              Sign in
+            </Link>
+          )}
+          {recovery === "fresh_token" && (
+            <button
+              type="button"
+              className="underline"
+              onClick={() => void requestLinkToken()}
+            >
+              {state.kind === "connect_not_applied"
+                ? "Start a new connection"
+                : "Try again"}
+            </button>
+          )}
+          {recovery === "repair" && (
+            <button
+              type="button"
+              className="underline"
+              onClick={() => router.push("/accounts")}
+            >
+              Review bank connection
             </button>
           )}
         </div>
       )}
 
-      {status === "sync_error" && plaidItemUuid && (
-        <button
-          type="button"
-          onClick={retrySync}
-          className="w-fit rounded-xl border border-primary/40 px-6 py-3 text-sm font-bold text-primary hover:bg-primary/10 transition-colors"
-        >
-          Retry transaction sync
-        </button>
-      )}
+      {/* A fresh sync is safe whenever no sign-in or bank repair is required. */}
+      {state.kind === "sync_incomplete" &&
+        (recovery === "retry" || recovery === "check_status") && (
+          <button
+            type="button"
+            onClick={retrySync}
+            className="w-fit rounded-xl border border-primary/40 px-6 py-3 text-sm font-bold text-primary hover:bg-primary/10 transition-colors"
+          >
+            Retry transaction sync
+          </button>
+        )}
     </div>
   );
 }
