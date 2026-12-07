@@ -1,6 +1,5 @@
 "use client";
 
-import Spinner from "@/components/common/Spinner";
 import { RefreshCw, Wrench } from "lucide-react";
 import Link from "next/link";
 import { useRouter } from "next/navigation";
@@ -45,7 +44,7 @@ const ROW_STYLE: Record<BatchRow["state"], string> = {
   sign_in: "text-tertiary",
 };
 
-function SyncDashboardButton({ institutionNames = {} }: Props) {
+export function useDashboardSync({ institutionNames = {} }: Props) {
   const [sync, setSync] = useState<SyncState>({ kind: "idle" });
   const [repair, setRepair] = useState<RepairState>({ kind: "none" });
   // State disables the UI; the ref also blocks a second click before re-render.
@@ -61,7 +60,7 @@ function SyncDashboardButton({ institutionNames = {} }: Props) {
       // The body is classified before the HTTP status: a 409/500/503/504 can
       // still carry confirmed per-Item persistence.
       const summary = presentSyncAll(response, institutionNames);
-      setSync({ kind: "done", summary });
+      setSync(summary.tone === "success" ? { kind: "idle" } : { kind: "done", summary });
       setRepair({ kind: "none" });
       toast[summary.tone](summary.headline);
       // One read-only refresh after confirmed persistence. Never a new sync.
@@ -124,70 +123,66 @@ function SyncDashboardButton({ institutionNames = {} }: Props) {
       <span className="flex flex-col gap-1">
         <button
           type="button"
-          className="inline-flex h-8 w-fit items-center gap-2 rounded-xl border border-primary/25 bg-primary/10 px-3 text-xs font-bold text-primary hover:bg-primary/15 disabled:pointer-events-none disabled:opacity-60"
+          className="inline-flex min-h-8 w-fit max-w-full items-center gap-2 rounded-xl border border-primary/25 bg-primary/10 px-3 py-1 text-left text-xs font-bold text-primary hover:bg-primary/15 disabled:pointer-events-none disabled:opacity-60"
           onClick={() => (mine && repair.kind === "ready" ? handleOpenUpdate() : prepareRepair(target))}
           disabled={busy || otherActive}
         >
-          <Wrench className="h-3.5 w-3.5" />
-          {mine && repair.kind === "creating_token" ? "Preparing update"
-            : mine && repair.kind === "ready" ? `Open Plaid update for ${row.label}`
-              : `Update ${row.label}`}
+          <Wrench className="h-3.5 w-3.5 shrink-0" />
+          <span className="min-w-0 wrap-anywhere">
+            {mine && repair.kind === "creating_token" ? "Preparing update"
+              : mine && repair.kind === "ready" ? `Open Plaid update for ${row.label}`
+                : `Update ${row.label}`}
+          </span>
         </button>
         {mine && repair.kind === "failed" && <span className="text-xs">{repair.message}</span>}
       </span>
     );
   }
 
-  return (
-    <div className="flex flex-col relative shadow-lg rounded-2xl">
-      <button className="btn-primary" onClick={handleSync} disabled={busy}>
-        <RefreshCw className={`h-4 w-4 ${sync.kind === "syncing" ? "animate-spin" : ""}`} />
-        {sync.kind === "syncing" ? (
-          <div>
-            <Spinner />
-            Syncing...
-          </div>
-        ) : (
-          "Sync bank"
-        )}
-      </button>
-      {summary && (
-        <div className="mt-2 flex flex-col gap-2 rounded-xl border border-tertiary/30 bg-surface-container-high p-3 text-xs text-on-surface" role="status">
-          <p className="font-semibold">{summary.headline}</p>
-          {summary.rows.length > 0 && (
-            <ul className="flex flex-col gap-2">
-              {summary.rows.map((row) => (
-                <li key={row.plaidItemId} className="flex flex-col gap-1">
-                  <span className={ROW_STYLE[row.state]}>
-                    <span className="font-semibold">{row.label}:</span> {row.detail}
-                  </span>
-                  {renderRepair(row)}
-                </li>
-              ))}
-            </ul>
-          )}
-          {summary.uncertain && (
-            <p>
-              Some results could not be confirmed. A refresh shows the latest saved data but may not settle every result.{" "}
-              <button type="button" className="underline" onClick={() => router.refresh()}>
-                Refresh dashboard
-              </button>
-            </p>
-          )}
-          {summary.signIn && (
-            <Link href={LOGIN_PATH} className="underline">
-              Sign in
-            </Link>
-          )}
-          {!busy && (
-            <button type="button" className="w-fit underline" onClick={() => { setSync({ kind: "idle" }); setRepair({ kind: "none" }); }}>
-              Dismiss
-            </button>
-          )}
-        </div>
+  const syncButton = (
+    <button type="button" className="btn-primary" onClick={handleSync} disabled={busy}>
+      <RefreshCw aria-hidden="true" className={`h-4 w-4 ${sync.kind === "syncing" ? "animate-spin" : ""}`} />
+      {sync.kind === "syncing" ? "Syncing..." : "Sync bank"}
+    </button>
+  );
+
+  const resultPanel = summary && (
+    <div role="status" aria-label="Synchronization result" className="flex min-w-0 flex-col gap-2 wrap-anywhere rounded-xl border border-tertiary/30 bg-surface-container-high p-3 text-xs text-on-surface">
+      <p className="font-semibold">{summary.headline}</p>
+      {summary.rows.length > 0 && (
+        <ul className="flex flex-col gap-2">
+          {summary.rows.map((row) => (
+            <li key={row.plaidItemId} className="flex flex-col gap-1">
+              <span className={ROW_STYLE[row.state]}>
+                <span className="font-semibold">{row.label}:</span> {row.detail}
+              </span>
+              {renderRepair(row)}
+            </li>
+          ))}
+        </ul>
+      )}
+      {summary.uncertain && (
+        <p>
+          Some results could not be confirmed. A refresh shows the latest saved data but may not settle every result.{" "}
+          <button type="button" className="underline" onClick={() => router.refresh()}>
+            Refresh dashboard
+          </button>
+        </p>
+      )}
+      {summary.signIn && (
+        <Link href={LOGIN_PATH} className="underline">
+          Sign in
+        </Link>
+      )}
+      {!summary.uncertain && (repair.kind === "none" || repair.kind === "failed") && (
+        <button type="button" className="w-fit underline" onClick={() => {
+          if (!inFlight.current) setSync({ kind: "idle" });
+        }}>
+          Dismiss
+        </button>
       )}
     </div>
   );
-}
 
-export default SyncDashboardButton;
+  return { syncButton, resultPanel };
+}
