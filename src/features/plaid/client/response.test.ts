@@ -43,7 +43,7 @@ describe("client contract mirrors the server contract", () => {
       "src/features/plaid/client/presentation.ts",
       "src/components/connectBank/ConnectButtonComponent.tsx",
       "src/components/addAccounts/AddAccountButton.tsx",
-      "src/features/dashboard/components/SyncDashboardButton.tsx",
+      "src/features/dashboard/components/useDashboardSync.tsx",
       "src/features/accounts/components/RepairConnectionButton.tsx",
       "src/features/accounts/components/SyncInstitutionButton.tsx",
     ];

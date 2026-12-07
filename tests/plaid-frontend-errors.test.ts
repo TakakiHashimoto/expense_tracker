@@ -4,7 +4,7 @@
 import { Children, createElement, isValidElement, useEffect, type ReactElement, type ReactNode } from "react";
 import { renderToStaticMarkup } from "react-dom/server";
 import { beforeEach, describe, expect, it, vi } from "vitest";
-import SyncDashboardButton from "@/features/dashboard/components/SyncDashboardButton";
+import DashboardHeader from "@/features/dashboard/components/DashboarHeader";
 import ConnectButton from "@/components/connectBank/ConnectButtonComponent";
 import AddAccountButton from "@/components/addAccounts/AddAccountButton";
 import RepairConnectionButton from "@/features/accounts/components/RepairConnectionButton";
@@ -109,11 +109,12 @@ beforeEach(() => {
 
 // ---------------------------------------------------------------- Sync All
 const synced = (id: string, added = 0, modified = 0) => ({ plaidItemId: id, status: "synced", addedCount: added, modifiedCount: modified, removedCount: 0 });
+const busy = (id: string) => ({ plaidItemId: id, status: "busy", failure: { code: "SYNC_ALREADY_IN_PROGRESS", action: "check_status", outcome: "not_applied", message: "This bank connection is already being synced." } });
 const failed = (id: string, failure: object) => ({ plaidItemId: id, status: "failed", failure: { message: "server text", ...failure } });
 const LOGIN = { code: "ITEM_LOGIN_REQUIRED", action: "reconnect", outcome: "not_applied", accountRefreshStatus: "not_completed", transactionOutcome: "not_applied" };
 
 async function syncAll(status: number, body: object | Response | Error) {
-  mount(() => SyncDashboardButton({ institutionNames: NAMES }));
+  mount(() => DashboardHeader({ institutionNames: NAMES }));
   if (body instanceof Error) request.mockRejectedValueOnce(body);
   else request.mockResolvedValueOnce(body instanceof Response ? body : response(status, body));
   await click("Sync bank");
@@ -121,24 +122,24 @@ async function syncAll(status: number, body: object | Response | Error) {
   return html();
 }
 
-describe("SyncDashboardButton (F2.1 P1-2)", () => {
+describe("Dashboard header synchronization", () => {
   it("reports all Items synced and refreshes once", async () => {
     const page = await syncAll(200, { success: true, syncedItemCount: 2, busyItemCount: 0, itemResults: [synced(A, 2, 1), synced(B, 1, 0)] });
-    expect(page).toContain("All banks synchronized: 3 new, 1 updated");
-    expect(page).toContain("Alpha Bank");
-    expect(page).not.toContain(A);
+    expect(page).not.toContain("Synchronization result");
+    expect(page).not.toContain("All banks synchronized");
+    expect(ui.success).toHaveBeenCalledWith("All banks synchronized: 3 new, 1 updated");
     expect(ui.success).toHaveBeenCalledOnce();
     expect(ui.refresh).toHaveBeenCalledOnce();
   });
 
   it("treats a zero-change sync as success", async () => {
     const page = await syncAll(200, { success: true, itemResults: [synced(A)] });
-    expect(page).toContain("All banks synchronized: 0 new, 0 updated");
+    expect(page).not.toContain("Synchronization result");
+    expect(ui.success).toHaveBeenCalledWith("All banks synchronized: 0 new, 0 updated");
     expect(ui.refresh).toHaveBeenCalledOnce();
   });
 
   it("never calls an all-busy HTTP 200 batch a success, nor claims a worker is running", async () => {
-    const busy = (id: string) => ({ plaidItemId: id, status: "busy", failure: { code: "SYNC_ALREADY_IN_PROGRESS", action: "check_status", outcome: "not_applied", message: "This bank connection is already being synced." } });
     const page = await syncAll(200, { success: true, syncedItemCount: 0, busyItemCount: 2, addedCount: 0, modifiedCount: 0, itemResults: [busy(A), busy(B)] });
     expect(page).not.toContain("All banks synchronized");
     expect(page).toContain("No bank was synchronized (2 could not start)");
@@ -146,6 +147,20 @@ describe("SyncDashboardButton (F2.1 P1-2)", () => {
     expect(page).not.toContain("already being synced");
     expect(ui.success).not.toHaveBeenCalled();
     expect(ui.refresh).not.toHaveBeenCalled();
+  });
+
+  it("shows success plus busy below the header and refreshes only once on HTTP 200", async () => {
+    const page = await syncAll(200, { success: true, syncedItemCount: 1, busyItemCount: 1, itemResults: [synced(A), busy(B)] });
+    expect(page).toMatch(/<\/header><div role="status" aria-label="Synchronization result"/);
+    expect(page).toContain("1 synchronized, 1 could not start");
+    expect(page).toContain("Alpha Bank:");
+    expect(page).toContain("Beta Credit Union:");
+    expect(page).not.toContain(A);
+    expect(ui.success).not.toHaveBeenCalled();
+    expect(ui.refresh).toHaveBeenCalledOnce();
+    await click("Dismiss");
+    expect(html()).not.toContain("Synchronization result");
+    expect(request).toHaveBeenCalledOnce();
   });
 
   it("keeps a synced Item beside a provider timeout and refreshes on HTTP 504", async () => {
@@ -166,6 +181,7 @@ describe("SyncDashboardButton (F2.1 P1-2)", () => {
     expect(page).toContain("The sync outcome could not be confirmed");
     expect(page).toContain("Refresh dashboard");
     expect(ui.refresh).toHaveBeenCalledOnce();
+    expect(labels()).not.toContain("Dismiss");
     await click("Refresh dashboard");
     expect(ui.refresh).toHaveBeenCalledTimes(2);
     expect(html()).toContain("Some results could not be confirmed"); // warning survives the refresh
@@ -206,7 +222,9 @@ describe("SyncDashboardButton (F2.1 P1-2)", () => {
     request.mockResolvedValueOnce(response(200, { link_token: "link-update-b" }));
     await click("Update Beta Credit Union");
     expect(sentBody(1)).toEqual({ plaid_item_uuid: B });
+    tree(); // Capture the sync controls’ Link callbacks after rendering Add Bank.
     expect(ui.linkToken).toBe("link-update-b");
+    expect(labels()).not.toContain("Dismiss");
     // Other rows wait while B's update session is ready.
     expect(control("Update Alpha Bank").disabled).toBe(true);
     ui.onExit!(null);
@@ -224,6 +242,24 @@ describe("SyncDashboardButton (F2.1 P1-2)", () => {
     expect(labels().some((label) => label.startsWith("Update "))).toBe(false);
     expect(page).toContain("Some results could not be read");
     expect(page).toContain("Refresh dashboard");
+  });
+
+  it("keeps the selected repair visible through a same-render dismiss and a repeated click", async () => {
+    await syncAll(409, { itemResults: [failed(A, LOGIN)] });
+    let finish!: (value: Response) => void;
+    request.mockImplementationOnce(() => new Promise<Response>((resolve) => { finish = resolve; }));
+    const prepare = control("Update Alpha Bank").onClick!;
+    const dismiss = control("Dismiss").onClick!;
+    const pending = prepare();
+    void prepare();
+    dismiss();
+    expect(labels()).not.toContain("Dismiss");
+    expect(control("Preparing update").disabled).toBe(true);
+    finish(response(200, { link_token: "fixture-update" }));
+    await pending;
+    expect(control("Open Plaid update for Alpha Bank").disabled).toBe(false);
+    expect(labels()).not.toContain("Dismiss");
+    expect(urls()).toEqual(["/api/plaid/sync-all", "/api/plaid/update-link-token"]);
   });
 
   it("distinguishes Items not attempted because of the time budget", async () => {
@@ -273,7 +309,7 @@ describe("SyncDashboardButton (F2.1 P1-2)", () => {
   });
 
   it("dispatches one sync for repeated clicks and supports the legacy success shape", async () => {
-    mount(() => SyncDashboardButton({}));
+    mount(() => DashboardHeader({}));
     let resolve!: (value: Response) => void;
     request.mockImplementationOnce(() => new Promise<Response>((r) => { resolve = r; }));
     const handler = control("Sync bank").onClick!;
@@ -284,7 +320,8 @@ describe("SyncDashboardButton (F2.1 P1-2)", () => {
     resolve(response(200, { success: true, addedCount: 4, modifiedCount: 1, syncedItemCount: 1, busyItemCount: 0 }));
     await first;
     expect(request).toHaveBeenCalledOnce();
-    expect(html()).toContain("Synced 4 new, 1 updated");
+    expect(html()).not.toContain("Synchronization result");
+    expect(ui.success).toHaveBeenCalledWith("Synced 4 new, 1 updated");
     expect(ui.refresh).toHaveBeenCalledOnce();
   });
 
@@ -296,7 +333,8 @@ describe("SyncDashboardButton (F2.1 P1-2)", () => {
     ui.index = 0; current(); // the Link callbacks of the latest render
     await ui.onSuccess!("unused", {});
     expect(urls()).toEqual(["/api/plaid/sync-all", "/api/plaid/update-link-token", "/api/plaid/sync-all"]);
-    expect(html()).toContain("All banks synchronized");
+    expect(html()).not.toContain("Synchronization result");
+    expect(ui.success).toHaveBeenCalledWith("All banks synchronized: 0 new, 0 updated");
   });
 });
 
