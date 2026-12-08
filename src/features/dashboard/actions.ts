@@ -1,188 +1,59 @@
 "use server";
 
 import { createClient } from "@/lib/supabase/server";
-import { SupabaseClient, type User } from "@supabase/supabase-js";
+import { type SupabaseClient, type User } from "@supabase/supabase-js";
+import type { Database } from "@/types/database.types";
 import {
-  type Transaction,
   type DashboardData,
-  type TransactionRow,
-  type SpendingByCategory,
   type DashboardAccount,
+  type RecentTransaction,
 } from "./type";
-import { DashboardDateRange, getDashboardDateRange } from "@/lib/dateRanges";
+import { getReportingToday } from "@/lib/reportingCalendar";
 import { grabUser } from "@/lib/getUser";
+import { parseReportingCurrency } from "@/lib/money/currency";
+import { fetchFinancialReport } from "@/features/reporting/server";
+import {
+  TRANSACTION_SEMANTIC_COLUMNS,
+  parseTransactionSemantics,
+} from "@/features/transactions/domain/transactionSemantics";
 
-/**
- *
- * @param user
- * @param supabase
- * @param firstDayOfMonth
- * @param firstDayOfNextMonth
- * @returns { account_id: string; category_id: string; posted_date: string; amount: number; merchant: string; note: string;}[] ;
- */
-async function getThisMonthExpenses(
-  user: User,
-  supabase: SupabaseClient,
-  range: DashboardDateRange,
-): Promise<TransactionRow[]> {
-  // get this month expenses
-  const { data: transactions, error } = await supabase
-    .from("transactions")
-    .select(
-      "id, account_id, category_id, posted_date, amount, merchant, note, category:categories(name, kind)",
-    )
-    .eq("user_id", user.id)
-    .or("is_removed.is.null,is_removed.eq.false")
-    .lt("amount", 0)
-    .gte("posted_date", range.monthStartDate)
-    .lt("posted_date", range.nextMonthStartDate)
-    .order("posted_date", { ascending: false });
+type Client = SupabaseClient<Database>;
 
-  if (error) {
-    console.error(error); // 'time zone "gmt-0800" not recognized'
-    throw new Error("Failed to fetch monthly expenses");
-  }
-
-  return (transactions ?? []) as unknown as TransactionRow[]; // data cab be []
-}
-
-async function getThisMonthIncome(
-  user: User,
-  supabase: SupabaseClient,
-  range: DashboardDateRange,
-): Promise<Transaction[]> {
-  const { data: income, error } = await supabase
-    .from("transactions")
-    .select("id, account_id, category_id, posted_date, amount, merchant, note")
-    .eq("user_id", user.id)
-    .or("is_removed.is.null,is_removed.eq.false")
-    .gt("amount", 0)
-    .gte("posted_date", range.monthStartDate)
-    .lt("posted_date", range.nextMonthStartDate)
-    .order("posted_date", { ascending: false });
-
-  if (error) {
-    throw new Error("Failed to fetch this month income");
-  }
-
-  return income ?? [];
-}
-
-// get recent transactions
+// The latest 20 transactions in every currency; each is displayed in its own
+// currency. This is a list, not an aggregate: no money is summed here.
 async function getRecentTransactions(
   user: User,
-  supabase: SupabaseClient,
-): Promise<TransactionRow[]> {
-  const { data: recentTransactions, error } = await supabase
+  supabase: Client,
+): Promise<RecentTransaction[]> {
+  const { data, error } = await supabase
     .from("transactions")
     .select(
-      "id, account_id, category_id, posted_date, amount, merchant, note,category:categories (name, kind)",
+      `id, posted_date, amount, merchant, name, ${TRANSACTION_SEMANTIC_COLUMNS}, category:categories(name)`,
     )
     .eq("user_id", user.id)
-    .or("is_removed.is.null,is_removed.eq.false")
+    .eq("is_removed", false)
     .order("posted_date", { ascending: false })
+    .order("id", { ascending: false })
     .limit(20);
 
   if (error) {
     throw new Error("Failed to fetch recent transactions");
   }
 
-  return (recentTransactions ?? []) as unknown as TransactionRow[];
-}
-
-// get today's expenses
-async function getTodayExpenses(
-  user: User,
-  supabase: SupabaseClient,
-  range: DashboardDateRange,
-) {
-  const { data, error } = await supabase.rpc("get_daily_expenses", {
-    target_date: range.todayDate,
-  });
-
-  if (error) {
-    console.error(error);
-    throw new Error("Failed to fetch today's expenses");
-  }
-
-  return data;
-}
-
-// get total monthly expenses
-async function getTotalMonthlyExpenses(
-  user: User,
-  supabase: SupabaseClient,
-  range: DashboardDateRange,
-): Promise<number> {
-  // here rpc is created and calling that rpc
-
-  const { data, error } = await supabase.rpc("get_monthly_expense_total", {
-    start_date: range.monthStartDate,
-    end_date: range.nextMonthStartDate,
-  });
-
-  if (error) {
-    throw new Error("Failed to fetch this month expenses");
-  }
-
-  return data ?? 0;
-}
-
-// Get spendings by category
-async function getSpendingByCategory(
-  user: User,
-  supabase: SupabaseClient,
-  range: DashboardDateRange,
-): Promise<SpendingByCategory[]> {
-  // [ { categoryName:string, amount: number, percentage: number }...  ]
-
-  // this return [] of TransactionRow
-  // You only need this 1 db query
-  const thisMonthSpendings = await getThisMonthExpenses(user, supabase, range);
-
-  const categAmountMap = new Map<string, number>();
-
-  // creating a map for each category: { "Food", 40... } etc
-  for (const spending of thisMonthSpendings) {
-    const categName = spending.category?.name ?? "Uncategorized";
-
-    const currentAmount = categAmountMap.get(categName) ?? 0;
-
-    categAmountMap.set(categName, currentAmount + Math.abs(spending.amount));
-  }
-
-  const totalThisMonthSpendingAmount = Array.from(
-    categAmountMap.values(),
-  ).reduce((sum, cur) => sum + cur, 0);
-
-  const result = Array.from(categAmountMap.entries())
-    .map(([categName, amount]) => ({
-      categoryName: categName,
-      amount: amount,
-      percentage:
-        totalThisMonthSpendingAmount === 0
-          ? 0
-          : Math.round((amount / totalThisMonthSpendingAmount) * 100),
-    }))
-    .sort((a, b) => b.amount - a.amount);
-
-  return result;
+  return (data ?? []).map((row) => ({
+    id: row.id,
+    name: row.merchant ?? row.name ?? "Unknown Merchant",
+    amount: Number(row.amount),
+    postedDate: row.posted_date,
+    categoryName: row.category?.name ?? null,
+    ...parseTransactionSemantics(row, row.id),
+  }));
 }
 
 async function getDashboardAccounts(
   user: User,
-  supabase: SupabaseClient,
+  supabase: Client,
 ): Promise<DashboardAccount[]> {
-  type AccountRow = {
-    id: string;
-    name: string | null;
-    type: string | null;
-    subtype: string | null;
-    is_active: boolean;
-    mask: string | null;
-    plaid_item: { id: string | null; institution_name: string | null } | null;
-  };
-
   const { data: accountsData, error: accountsError } = await supabase
     .from("accounts")
     .select(
@@ -196,9 +67,7 @@ async function getDashboardAccounts(
     throw new Error("Failed to fetch accounts");
   }
 
-  const accountRows = (accountsData ?? []) as unknown as AccountRow[];
-
-  const result = accountRows.map((account) => ({
+  return (accountsData ?? []).map((account) => ({
     id: account.id,
     name: account.name ?? "Unknown account",
     type: account.type,
@@ -208,11 +77,13 @@ async function getDashboardAccounts(
     institutionName: account.plaid_item?.institution_name ?? null,
     plaidItemId: account.plaid_item?.id ?? null,
   }));
-
-  return result;
 }
 
-export async function getDashboardData(): Promise<DashboardData> {
+export async function getDashboardData(
+  requestedCurrency?: unknown,
+): Promise<DashboardData> {
+  // Server Actions receive untrusted arguments: validate at runtime.
+  const currency = parseReportingCurrency(requestedCurrency);
   const supabase = await createClient();
   const user = await grabUser(supabase);
 
@@ -229,44 +100,35 @@ export async function getDashboardData(): Promise<DashboardData> {
     return { ok: true, hasPlaidItems: false };
   }
 
-  const range = getDashboardDateRange("America/Vancouver");
+  // One reporting clock (America/Vancouver) for "this month" and "today".
+  const today = getReportingToday();
 
-  const [
-    monthlyIncome,
-    recentTransactions,
-    monthlyTotal,
-    todayTotal,
-    spendingByCategory,
-    dashboardAccounts,
-  ] = await Promise.all([
-    getThisMonthIncome(user, supabase, range),
-    getRecentTransactions(user, supabase),
-    getTotalMonthlyExpenses(user, supabase, range),
-    getTodayExpenses(user, supabase, range),
-    getSpendingByCategory(user, supabase, range),
-    getDashboardAccounts(user, supabase),
-  ]);
+  const [monthReport, todayReport, recentTransactions, accounts] =
+    await Promise.all([
+      fetchFinancialReport(
+        supabase,
+        { startDate: today.monthStartDate, endDate: today.nextMonthStartDate },
+        currency,
+      ),
+      fetchFinancialReport(
+        supabase,
+        { startDate: today.todayDate, endDate: today.tomorrowDate },
+        currency,
+      ),
+      getRecentTransactions(user, supabase),
+      getDashboardAccounts(user, supabase),
+    ]);
 
   return {
     ok: true,
     hasPlaidItems: true,
-    stats: {
-      monthlySpending: monthlyTotal,
-      monthlyIncome: monthlyIncome.reduce((acc, cur) => acc + cur.amount, 0),
-      todayTotal: todayTotal,
-      recentActivities: recentTransactions.length,
-    },
-    recentTransactions: recentTransactions.map((tran) => {
-      return {
-        id: tran.id,
-        name: tran.merchant ?? "Unknown Merchant",
-        amount: tran.amount,
-        postedDate: tran.posted_date,
-        categoryName: tran.category?.name ?? null,
-        categoryKind: tran.category?.kind ?? null,
-      };
-    }),
-    spendingByCategory,
-    accounts: dashboardAccounts,
+    currency,
+    timeZone: today.timeZone,
+    month: today.currentMonth,
+    todayDate: today.todayDate,
+    monthReport,
+    todayReport,
+    recentTransactions,
+    accounts,
   };
 }

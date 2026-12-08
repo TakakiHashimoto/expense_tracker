@@ -1,4 +1,8 @@
-export type TransactionItem = {
+import type { FinancialReport } from "@/features/reporting/financialReport";
+import type { ReportingCurrency } from "@/lib/money/currency";
+import type { TransactionSemantics } from "./domain/transactionSemantics";
+
+export type TransactionItem = TransactionSemantics & {
   id: string;
   name: string;
   merchant: string;
@@ -6,7 +10,6 @@ export type TransactionItem = {
   postedDate: string;
   categoryId: string | null;
   categoryName: string | null;
-  categoryKind: "income" | "expense" | null;
   accountName: string | null;
   institutionName: string | null;
 };
@@ -15,7 +18,10 @@ export type TransactionsPageData =
   | {
       ok: true;
       transactions: TransactionItem[];
-      summary: { income: number; expense: number; net: number };
+      currency: ReportingCurrency;
+      timeZone: string;
+      /** Authoritative SQL report for the month in the reporting currency. */
+      report: FinancialReport;
       pagination: {
         page: number;
         pageSize: number;
@@ -26,12 +32,26 @@ export type TransactionsPageData =
   | { ok: false; error: string }
   | { ok: false; error: string; code?: "PAGE_OUT_OF_RANGE" };
 
-// type for the filtering
+// List filters. Kind filters use the reporting kind (transactions.transaction_kind);
+// "unclassified" includes rows whose classification conflicts with the amount.
 export type TransactionTypeFilter =
   | "all"
   | "income"
   | "expense"
+  | "refund"
+  | "transfer"
+  | "unclassified"
   | "uncategorized";
+
+export const TRANSACTION_TYPE_FILTERS: readonly TransactionTypeFilter[] = [
+  "all",
+  "income",
+  "expense",
+  "refund",
+  "transfer",
+  "unclassified",
+  "uncategorized",
+];
 
 // types for sorting
 export type TransactionSort =
@@ -48,11 +68,9 @@ export type TransactionFilters = {
 export function parseTransactionTypeFilter(
   value: string | undefined,
 ): TransactionTypeFilter {
-  if (value === "income" || value === "expense" || value === "uncategorized") {
-    return value;
-  }
-
-  return "all";
+  return (TRANSACTION_TYPE_FILTERS as readonly string[]).includes(value ?? "")
+    ? (value as TransactionTypeFilter)
+    : "all";
 }
 
 export function parseTransactionTypeSort(
@@ -70,7 +88,7 @@ export function parseTransactionTypeSort(
   return "date_desc";
 }
 
-export type TransactionDetail = {
+export type TransactionDetail = TransactionSemantics & {
   id: string;
   amount: number;
   merchant: string | null;
@@ -79,9 +97,9 @@ export type TransactionDetail = {
 
   postedDate: string;
   postedDatetime: string | null;
+  authorizedDate: string | null;
 
   paymentChannel: string | null;
-  pending: boolean;
 
   category: {
     id: string;
@@ -91,7 +109,12 @@ export type TransactionDetail = {
 
   institutionName: string | null;
 
-  account: { name: string | null; type: string; mask: string | null } | null;
+  account: {
+    name: string | null;
+    type: string;
+    mask: string | null;
+    currency: string | null;
+  } | null;
 };
 
 export type CategoryType = {
@@ -99,3 +122,20 @@ export type CategoryType = {
   name: string;
   kind: "income" | "expense";
 };
+
+/** The reporting kind a list filter selects, or null for non-kind filters. */
+export function kindForFilter(
+  type: TransactionTypeFilter,
+): "income" | "expense" | "refund" | "transfer" | "unknown" | null {
+  switch (type) {
+    case "income":
+    case "expense":
+    case "refund":
+    case "transfer":
+      return type;
+    case "unclassified":
+      return "unknown";
+    default:
+      return null;
+  }
+}

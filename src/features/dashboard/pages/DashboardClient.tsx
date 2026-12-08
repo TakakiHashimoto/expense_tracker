@@ -1,11 +1,13 @@
 import { type DashboardData } from "../type";
 import DashboardStats from "../components/DashboardStats";
-import { formatValue } from "@/lib/formatValue";
+import { formatMoney } from "@/lib/money/format";
 import Link from "next/link";
 import RecentTransactions from "../components/RecentTransactions";
 import SpendingByCategory from "../components/SpendingByCategory";
 import ConnectedAccounts from "../components/ConnectedAccounts";
 import DashboardHeader from "../components/DashboarHeader";
+import ReportingCurrencySwitcher from "@/features/reporting/components/ReportingCurrencySwitcher";
+import FinancialDisclosures from "@/features/reporting/components/FinancialDisclosures";
 
 type Props = { initialValue: DashboardData };
 
@@ -44,32 +46,45 @@ export default function DashboardClient({ initialValue }: Props) {
     }
   }
 
+  const { currency, monthReport, todayReport } = initialValue;
+  const month = monthReport.summary;
+  const today = todayReport.summary;
+  const reviewHref = `/transactions?month=${initialValue.month}&type=unclassified&currency=${currency}`;
+
   return (
     <div className="flex gap-2">
       <div className="flex w-full min-w-0 flex-col pt-20 px-4 pb-6 max-w-7xl mx-auto space-y-10 lg:pt-15 lg:pl-80 lg:pr-10">
         <DashboardHeader institutionNames={institutionNames} />
-        <section className="grid grid-cols-1 md:grid-cols-4 gap-6 mb-10">
+        <ReportingCurrencySwitcher currency={currency} />
+        <section className="grid grid-cols-1 md:grid-cols-4 gap-6">
           <DashboardStats
-            title="THIS MONTH SPENDING"
-            value={formatValue(initialValue.stats.monthlySpending, "money")}
+            title="THIS MONTH NET SPENDING"
+            value={formatMoney(month.netSpending, currency)}
             type="monthly-spending"
+            note={month.netSpending < 0 ? "Refunds exceed spending" : null}
           />
           <DashboardStats
-            title="TODAY"
-            value={formatValue(initialValue.stats.todayTotal, "money")}
+            title="TODAY NET SPENDING"
+            value={formatMoney(today.netSpending, currency)}
             type="today-total"
+            note={today.netSpending < 0 ? "Refunds exceed spending" : null}
           />
           <DashboardStats
             title="MONTHLY INCOME"
-            value={formatValue(initialValue.stats.monthlyIncome, "money")}
+            value={formatMoney(month.income, currency)}
             type="monthly-income"
           />
           <DashboardStats
-            title="RECENT ACTIVITIES"
-            value={formatValue(initialValue.stats.recentActivities, "count")}
-            type="recent-activities"
+            title="INCOME − SPENDING"
+            value={formatMoney(month.incomeMinusSpending, currency, { signDisplay: "exceptZero" })}
+            type="income-minus-spending"
           />
         </section>
+        <FinancialDisclosures
+          report={monthReport}
+          timeZone={initialValue.timeZone}
+          reviewHref={reviewHref}
+        />
 
         <section className="mb-4">
           <ConnectedAccounts accounts={initialValue.accounts} />
@@ -84,7 +99,8 @@ export default function DashboardClient({ initialValue }: Props) {
           </div>
 
           <SpendingByCategory
-            spendingByCategory={initialValue.spendingByCategory}
+            categories={monthReport.categories}
+            currency={currency}
           />
         </section>
       </div>

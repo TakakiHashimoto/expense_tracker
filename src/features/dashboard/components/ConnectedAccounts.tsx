@@ -1,4 +1,4 @@
-import Link from "next/link";
+import ReportingCurrencyLink from "@/features/reporting/components/ReportingCurrencyLink";
 import { DashboardAccount } from "../type";
 import AccountItem from "./AccountItem";
 
@@ -40,12 +40,12 @@ function ConnectedAccounts({ accounts }: Props) {
             </span>
           </p>
         </div>
-        <Link
+        <ReportingCurrencyLink
           className="text-primary text-sm font-bold hover:underline underline-offset-4"
           href="/accounts"
         >
           Manage Accounts
-        </Link>
+        </ReportingCurrencyLink>
       </div>
       <div className="grid grid-cols-1 md:grid-cols-3 gap-6">
         {accounts.slice(0, 3).map((account) => (

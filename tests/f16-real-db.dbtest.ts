@@ -25,8 +25,11 @@ vi.mock("@/app/api/plaid/lib/plaid.helper", async (importOriginal) => {
 });
 // Supabase Auth is out of scope here (no GoTrue in the disposable stack): the
 // exchange route's authenticated user is a synthetic auth.users row.
-vi.mock("@/lib/supabase/server", () => ({ createClient: async () => ({}) }));
-vi.mock("@/lib/getUser", () => ({ grabUser: async () => ({ id: loopback.user }) }));
+vi.mock("@/lib/supabase/server", () => ({
+  createClient: async () => ({
+    auth: { getUser: async () => ({ data: { user: { id: loopback.user } }, error: null }) },
+  }),
+}));
 // C05b only: a controlled synchronous stall (unmetered CPU time) for one marked transaction.
 const STALL_MARKER = "F16 CPU STALL";
 const stall = vi.hoisted(() => ({ ms: 0 }));

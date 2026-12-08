@@ -41,15 +41,7 @@ function RecentTransactions({ transactions }: TransactionsType) {
       </div>
       <div className="flex flex-col gap-6">
         {displayTransactions.map((t) => (
-          <RecentTransactionItem
-            id={t.id}
-            key={t.id}
-            shop={t.name}
-            category={t.categoryName}
-            categoryKind={t.categoryKind}
-            date={t.postedDate}
-            amount={t.amount}
-          />
+          <RecentTransactionItem key={t.id} transaction={t} />
         ))}
       </div>
     </div>
@@ -57,11 +49,3 @@ function RecentTransactions({ transactions }: TransactionsType) {
 }
 
 export default RecentTransactions;
-
-// [] of below
-// { id: string;
-//   name: string;
-//   amount: number;
-//   date: string;
-//   categoryName: string | null;
-//   categoryKind: "income" | "expense" | null; }

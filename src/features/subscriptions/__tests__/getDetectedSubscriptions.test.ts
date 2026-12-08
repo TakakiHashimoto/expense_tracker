@@ -17,7 +17,7 @@ describe("getDetectedSubscriptions", () => {
         posted_date: "2026-08-15",
         pending: false,
         is_removed: false,
-        account: { currency: "USD" },
+        currency: "USD",
       },
       {
         id: "sep",
@@ -27,7 +27,7 @@ describe("getDetectedSubscriptions", () => {
         posted_date: "2026-09-15",
         pending: false,
         is_removed: false,
-        account: { currency: "USD" },
+        currency: "USD",
       },
       {
         id: "oct",
@@ -37,7 +37,7 @@ describe("getDetectedSubscriptions", () => {
         posted_date: "2026-10-15",
         pending: false,
         is_removed: false,
-        account: { currency: "USD" },
+        currency: "USD",
       },
     ];
 

@@ -55,6 +55,14 @@ const MERCHANT_RULES: MerchantRule[] = [
   { keywords: ["bc hydro", "rogers", "telus", "bell"], category: "Bills" },
 ];
 
+// Plaid PFC INCOME detailed values (v1 and v2), lower-cased.
+const INCOME_DETAIL_CATEGORIES = new Map<string, string>([
+  ["income_wages", "Salary"],
+  ["income_salary", "Salary"],
+  ["income_interest_earned", "Interest"],
+  ["income_dividends", "Dividends"],
+]);
+
 function normalizeMerchantName(rawMerchantName: string): string {
   return rawMerchantName.trim().toLowerCase();
 }
@@ -86,8 +94,15 @@ function normalizeCategory(
 
   // if kind === income,
   if (kind === "income") {
-    // if payroll / income, Salary
-    if (rawDetailed.includes("payroll") || rawPrimary.includes("income")) {
+    // Plaid PFC income: keep salary, interest and dividends distinct
+    // (v1 INCOME_WAGES, v2 INCOME_SALARY). Every other INCOME_* detail,
+    // including INCOME_TAX_REFUND, is "Other Income".
+    if (rawPrimary === "income") {
+      const name = INCOME_DETAIL_CATEGORIES.get(rawDetailed) ?? "Other Income";
+      return { kind: "income", name, rawCategory: rawPrimary };
+    }
+    // Legacy/non-PFC payroll descriptions
+    if (rawDetailed.includes("payroll")) {
       return { kind: "income", name: "Salary", rawCategory: rawPrimary };
     }
     // if refund, Refund

@@ -4,7 +4,7 @@ import {
   ConnectionHealth,
   HealthPresentation,
 } from "../types";
-import Link from "next/link";
+import ReportingCurrencyLink from "@/features/reporting/components/ReportingCurrencyLink";
 import { formatLastSync } from "../lib/formatSyncTime";
 import { formatCurrency } from "../lib/formatCurrency";
 import RepairConnectionButton from "../components/RepairConnectionButton";
@@ -66,7 +66,7 @@ function AccountDetailPageClient({ account, transactions, filters }: Props) {
 
   return (
     <main className="lg:ml-72 lg:mt-8 lg:p-12 mt-15 px-4 py-8 sm:px-8 max-w-container-max relative">
-      <Link
+      <ReportingCurrencyLink
         href={"/accounts"}
         className="mb-8 flex items-center gap-2 text-slate-muted hover:text-primary transition-colors cursor-pointer w-max group"
       >
@@ -74,7 +74,7 @@ function AccountDetailPageClient({ account, transactions, filters }: Props) {
         <span className="font-label-bold text-label-bold uppercase">
           Back to Accounts
         </span>
-      </Link>
+      </ReportingCurrencyLink>
       <section className="glass-panel rounded-2xl p-4 sm:p-6 lg:p-10 mb-section-gap relative bg-surface-container-low border-0">
         <div className="flex flex-col md:flex-row justify-between items-start md:items-end gap-4 relative z-10 mb-5">
           <div className="space-y-4 flex-1">

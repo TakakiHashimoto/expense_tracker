@@ -1,13 +1,13 @@
 import { ChevronRight } from "lucide-react";
 import { AccountPageAccount } from "../types";
-import Link from "next/link";
+import ReportingCurrencyLink from "@/features/reporting/components/ReportingCurrencyLink";
 import { formatCurrency } from "../lib/formatCurrency";
 
 type Props = { account: AccountPageAccount };
 
 function AccountItem({ account }: Props) {
   return (
-    <Link
+    <ReportingCurrencyLink
       href={`/accounts/${account.id}`}
       className="bg-surface-container-lowest rounded-xl p-4 flex justify-between items-center hover:bg-surface-container transition-colors cursor-pointer group"
     >
@@ -31,7 +31,7 @@ function AccountItem({ account }: Props) {
 
         <ChevronRight className="material-symbols-outlined text-on-surface-variant text-lg group-hover:translate-x-1 transition-transform" />
       </div>
-    </Link>
+    </ReportingCurrencyLink>
   );
 }
 

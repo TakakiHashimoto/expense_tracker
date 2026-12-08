@@ -14,7 +14,8 @@ export type SubscriptionDbRow = Pick<
   | "posted_date"
   | "pending"
   | "is_removed"
-> & { account: { currency: string } | null };
+  | "currency"
+>;
 
 const PAGE_SIZE = 500;
 
@@ -46,15 +47,18 @@ export async function getSubscriptionTransactions(
         posted_date,
         pending,
         is_removed,
-        account:accounts!transactions_user_id_account_id_fkey(
-          currency
-        )
+        currency
       `,
       )
       .eq("user_id", user.id)
       .eq("pending", false)
       .eq("is_removed", false)
       .lt("amount", 0)
+      // Transfers (e.g. inferred credit-card payments) are not purchases and
+      // must not become recurring-expense candidates. Refunds are inflows and
+      // are already excluded by amount < 0.
+      .neq("transaction_kind", "transfer")
+      .in("currency_source", ["provider_iso", "account_inferred"])
       .gte("posted_date", fromDate)
       .order("posted_date", { ascending: false })
       .order("id", { ascending: false })

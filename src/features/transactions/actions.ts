@@ -6,7 +6,19 @@ import {
   TransactionsPageData,
   CategoryType,
   TransactionItem,
+  kindForFilter,
 } from "./types";
+import type { ReportingCurrency } from "@/lib/money/currency";
+import {
+  REPORTING_TIME_ZONE,
+  isMonthStartDate,
+  nextMonthStartDate,
+} from "@/lib/reportingCalendar";
+import { fetchFinancialReport } from "@/features/reporting/server";
+import {
+  TRANSACTION_SEMANTIC_COLUMNS,
+  parseTransactionSemantics,
+} from "./domain/transactionSemantics";
 
 type TransactionDetailReturn = {
   transaction: TransactionDetail;
@@ -16,63 +28,13 @@ type TransactionDetailReturn = {
 type ArgumentType = {
   filters: TransactionFilters;
   q: string;
+  /** YYYY-MM-01 */
   month: string;
   page: string | undefined;
+  currency: ReportingCurrency;
 };
 
 const PAGE_SIZE = 50;
-
-function isValidMonthDate(input: string) {
-  // regex structure
-  if (!/^\d{4}-\d{2}-\d{2}$/.test(input)) {
-    return false;
-  }
-
-  // split
-  const [year, month, day] = input.split("-");
-  // convert year/month/day
-  const numYear = Number(year);
-  const numMonth = Number(month);
-  const numDay = Number(day);
-
-  // validate year
-  if (numYear < 1 || numYear > 9999) {
-    return false;
-  }
-
-  // validate month
-  if (!(numMonth <= 12 && numMonth >= 1)) {
-    return false;
-  }
-  // require day === 1
-  if (numDay !== 1) {
-    return false;
-  }
-
-  return true;
-}
-
-function getNextMonthStart(input: string) {
-  const [year, month, _day] = input.split("-");
-  const numYear = Number(year);
-  const numMonth = Number(month);
-
-  if (!isValidMonthDate(input)) {
-    throw new Error(`Invalid month: ${input}`);
-  }
-
-  if (numMonth === 12) {
-    if (numYear === 9999) {
-      throw new Error("Month exceeds supported year range");
-    }
-    const nextYear = String(numYear + 1).padStart(4, "0");
-    return `${nextYear}-01-01`;
-  }
-
-  const displayMonth = numMonth + 1;
-
-  return `${year}-${String(displayMonth).padStart(2, "0")}-01`;
-}
 
 function parsePageParam(value: string | undefined) {
   const page = Number(value);
@@ -89,43 +51,29 @@ export async function getTransactionPageData({
   q,
   month,
   page,
+  currency,
 }: ArgumentType): Promise<TransactionsPageData> {
   const supabase = await createClient();
   const user = await grabUser(supabase);
 
-  if (!isValidMonthDate(month)) {
+  if (!isMonthStartDate(month)) {
     return { ok: false, error: "Invalid month" };
   }
 
-  const nextMonthStart = getNextMonthStart(month);
+  const nextMonthStart = nextMonthStartDate(month);
 
-  const { data: monthlySummaryData, error: monthlySummaryError } =
-    await supabase.rpc("get_monthly_transaction_summary", {
-      start_date: month,
-      end_date: nextMonthStart,
-    });
+  // Totals come from the shared SQL report (same rules as the Dashboard).
+  const report = await fetchFinancialReport(
+    supabase,
+    { startDate: month, endDate: nextMonthStart },
+    currency,
+  );
 
-  if (monthlySummaryError) {
-    throw monthlySummaryError;
-  }
-
-  const monthlySummary = monthlySummaryData[0];
-
-  if (!monthlySummary) {
-    throw new Error("Monthly transaction summary was not returned.");
-  }
-
-  const summary = {
-    income: Number(monthlySummary.income),
-    expense: Number(monthlySummary.expense),
-    net: Number(monthlySummary.net),
-  };
-
-  // shape the query first before actually fetching data
+  // The list itself shows every currency; each row in its own currency.
   let query = supabase
     .from("transactions")
     .select(
-      `id, name, merchant, amount, posted_date, category_id, category: categories(name, kind), account: accounts!transactions_user_id_account_id_fkey(name, plaid_item: plaid_items!accounts_user_id_plaid_item_id_fkey(institution_name))`,
+      `id, name, merchant, amount, posted_date, category_id, ${TRANSACTION_SEMANTIC_COLUMNS}, category: categories(name), account: accounts!transactions_user_id_account_id_fkey(name, plaid_item: plaid_items!accounts_user_id_plaid_item_id_fkey(institution_name))`,
       { count: "exact" },
     )
     .eq("user_id", user.id)
@@ -142,16 +90,13 @@ export async function getTransactionPageData({
     query = query.or(`name.ilike.%${q}%,merchant.ilike.%${q}%`);
   }
 
+  const kind = kindForFilter(filters.type);
+  if (kind) {
+    query = query.eq("transaction_kind", kind);
+  }
+
   if (filters.type === "uncategorized") {
     query = query.is("category_id", null);
-  }
-
-  if (filters.type === "income") {
-    query = query.gt("amount", 0);
-  }
-
-  if (filters.type === "expense") {
-    query = query.lt("amount", 0);
   }
 
   if (filters.sort === "date_desc") {
@@ -203,20 +148,8 @@ export async function getTransactionPageData({
   const totalCount = count ?? 0;
   const totalPages = Math.ceil(totalCount / PAGE_SIZE);
 
-  const result = transactionData.map((t): TransactionItem => {
-    const categoryKind = t.category?.kind ?? null;
-
-    if (
-      categoryKind !== null &&
-      categoryKind !== "income" &&
-      categoryKind !== "expense"
-    ) {
-      throw new Error(
-        `Transaction ${t.id} has invalid category kind: ${categoryKind}`,
-      );
-    }
-
-    return {
+  const result = transactionData.map(
+    (t): TransactionItem => ({
       id: t.id,
       name: t.name ?? "Unknown",
       merchant: t.merchant ?? "Unknown merchant",
@@ -224,16 +157,18 @@ export async function getTransactionPageData({
       postedDate: t.posted_date,
       categoryId: t.category_id,
       categoryName: t.category?.name ?? null,
-      categoryKind,
       accountName: t.account?.name ?? null,
       institutionName: t.account?.plaid_item?.institution_name ?? null,
-    };
-  });
+      ...parseTransactionSemantics(t, t.id),
+    }),
+  );
 
   return {
     ok: true,
     transactions: result,
-    summary,
+    currency,
+    timeZone: REPORTING_TIME_ZONE,
+    report,
     pagination: {
       page: parsedPage,
       pageSize: PAGE_SIZE,
@@ -252,7 +187,7 @@ export async function getTransactionDetail(
   const { data: transactionData, error: transactionError } = await supabase
     .from("transactions")
     .select(
-      "id, amount, merchant, note, name, payment_channel, posted_date, posted_datetime, pending, category: categories(id, name, kind), institution_name: plaid_items!transactions_user_id_plaid_item_id_fkey(institution_name), account: accounts!transactions_user_id_account_id_fkey(name, type, mask)",
+      `id, amount, merchant, note, name, payment_channel, posted_date, posted_datetime, authorized_date, ${TRANSACTION_SEMANTIC_COLUMNS}, category: categories(id, name, kind), institution_name: plaid_items!transactions_user_id_plaid_item_id_fkey(institution_name), account: accounts!transactions_user_id_account_id_fkey(name, type, mask, currency)`,
     )
     .eq("user_id", user.id)
     .eq("id", transactionId)
@@ -311,9 +246,9 @@ export async function getTransactionDetail(
 
     postedDate: transactionData.posted_date,
     postedDatetime: transactionData.posted_datetime,
+    authorizedDate: transactionData.authorized_date,
 
     paymentChannel: transactionData.payment_channel,
-    pending: transactionData.pending,
 
     category: transactionCategory,
 
@@ -324,8 +259,11 @@ export async function getTransactionDetail(
           name: transactionData.account.name,
           type: transactionData.account.type,
           mask: transactionData.account.mask,
+          currency: transactionData.account.currency,
         }
       : null,
+
+    ...parseTransactionSemantics(transactionData, transactionData.id),
   };
 
   return { transaction, categories };

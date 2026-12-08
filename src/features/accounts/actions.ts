@@ -9,21 +9,15 @@ import {
   AccountDetailPageData,
 } from "./types";
 import { deriveConnectionHealth } from "./lib/lib.accounts";
-import { TransactionFilters } from "../transactions/types";
-
-type TransactionQueryRowType = {
-  id: string;
-  merchant: string | null;
-  name: string | null;
-  amount: number | string;
-  posted_date: string;
-  category_id: string | null;
-  category: { name: string | null; kind: "income" | "expense" | null } | null;
-  account: {
-    name: string | null;
-    plaid_item: { institution_name: string | null } | null;
-  } | null;
-};
+import {
+  TransactionFilters,
+  TransactionItem,
+  kindForFilter,
+} from "../transactions/types";
+import {
+  TRANSACTION_SEMANTIC_COLUMNS,
+  parseTransactionSemantics,
+} from "../transactions/domain/transactionSemantics";
 
 export async function getAccountPageData(): Promise<AccountPageData> {
   const supabase = await createClient();
@@ -170,13 +164,6 @@ export async function getAccountSpecificTransaction({
   const supabase = await createClient();
   const user = await grabUser(supabase);
 
-  const shouldFilterCategoryKind =
-    filters.type === "income" || filters.type === "expense";
-
-  const categorySelect = shouldFilterCategoryKind
-    ? "category: categories!inner(name, kind)"
-    : "category: categories(name, kind)";
-
   const sortColumnName =
     filters.sort === "amount_asc" || filters.sort === "amount_desc"
       ? "amount"
@@ -190,11 +177,11 @@ export async function getAccountSpecificTransaction({
   let query = supabase
     .from("transactions")
     .select(
-      `id, name, merchant, amount, posted_date, category_id, ${categorySelect}, account: accounts!transactions_user_id_account_id_fkey(name, plaid_item: plaid_items!accounts_user_id_plaid_item_id_fkey(institution_name))`,
+      `id, name, merchant, amount, posted_date, category_id, ${TRANSACTION_SEMANTIC_COLUMNS}, category: categories(name), account: accounts!transactions_user_id_account_id_fkey(name, plaid_item: plaid_items!accounts_user_id_plaid_item_id_fkey(institution_name))`,
     )
     .eq("user_id", user.id)
     .eq("account_id", accountId)
-    .or("is_removed.is.null,is_removed.eq.false");
+    .eq("is_removed", false);
 
   if (q) {
     query = query.or(`name.ilike.%${q}%,merchant.ilike.%${q}%`);
@@ -204,36 +191,36 @@ export async function getAccountSpecificTransaction({
     query = query.is("category_id", null);
   }
 
-  if (filters.type === "income") {
-    query = query.eq("category.kind", "income");
-  }
-
-  if (filters.type === "expense") {
-    query = query.eq("category.kind", "expense");
+  // Same kind-based filters as the Transactions page (not category kind).
+  const kind = kindForFilter(filters.type);
+  if (kind) {
+    query = query.eq("transaction_kind", kind);
   }
 
   const { data: transactionData, error: transactionError } = await query
     .order(sortColumnName, sortOrder)
-    .limit(50)
-    .returns<TransactionQueryRowType[]>();
+    .order("id", sortOrder)
+    .limit(50);
 
   if (transactionError) {
     console.error("Failed to fetch transactions", transactionError);
     return { ok: false, error: "Failed to fetch transactions" };
   }
 
-  const result = transactionData.map((t) => ({
-    id: t.id,
-    name: t.name ?? "Unknown",
-    merchant: t.merchant ?? "Unknown merchant",
-    amount: Number(t.amount),
-    postedDate: t.posted_date,
-    categoryId: t.category_id,
-    categoryName: t.category?.name ?? null,
-    categoryKind: t.category?.kind ?? null,
-    accountName: t.account?.name ?? null,
-    institutionName: t.account?.plaid_item?.institution_name ?? null,
-  }));
+  const result = transactionData.map(
+    (t): TransactionItem => ({
+      id: t.id,
+      name: t.name ?? "Unknown",
+      merchant: t.merchant ?? "Unknown merchant",
+      amount: Number(t.amount),
+      postedDate: t.posted_date,
+      categoryId: t.category_id,
+      categoryName: t.category?.name ?? null,
+      accountName: t.account?.name ?? null,
+      institutionName: t.account?.plaid_item?.institution_name ?? null,
+      ...parseTransactionSemantics(t, t.id),
+    }),
+  );
 
   return { ok: true, transactions: result };
 }

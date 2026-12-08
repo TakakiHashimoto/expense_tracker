@@ -60,7 +60,7 @@ function DeleteBudgetModal({ onClose, onDelete, budget, isDeleting }: Props) {
                 className="font-label-bold text-on-surface tracking-wide uppercase"
                 id="delete-modal-category-name"
               >
-                {budget.category.name}
+                {budget.categoryName}
               </p>
             </div>
           </div>
@@ -73,7 +73,7 @@ function DeleteBudgetModal({ onClose, onDelete, budget, isDeleting }: Props) {
               className="text-on-surface font-semibold"
               id="delete-modal-category-highlight"
             >
-              {budget.category.name}
+              {budget.categoryName}
             </span>{" "}
             budget? This will permanently remove this monthly budget. Your
             category and transaction history will not be deleted.

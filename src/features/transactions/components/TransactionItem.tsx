@@ -1,8 +1,9 @@
-import { formatAmount } from "@/lib/formatValue";
 import { type TransactionItem } from "../types";
-import Link from "next/link";
+import ReportingCurrencyLink from "@/features/reporting/components/ReportingCurrencyLink";
 import { categIconMap } from "@/lib/categIconMap";
 import { ReceiptText } from "lucide-react";
+import TransactionAmount from "./TransactionAmount";
+import TransactionKindBadge from "./TransactionKindBadge";
 
 type Props = { transaction: TransactionItem };
 
@@ -10,10 +11,8 @@ function TransactionItemRow({ transaction }: Props) {
   const CategoryIcon =
     categIconMap[transaction.categoryName ?? "Uncategorized"] ?? ReceiptText;
 
-  const textColor = transaction.amount > 0 ? "text-primary" : "text-tertiary";
-
   return (
-    <Link
+    <ReportingCurrencyLink
       href={`/transactions/${transaction.id}`}
       className="group flex w-full flex-col sm:flex-row sm:items-center items-start justify-between p-4 hover:bg-white/5 rounded-2xl transition-all cursor-pointer"
     >
@@ -28,11 +27,14 @@ function TransactionItemRow({ transaction }: Props) {
           <p className="text-sm text-on-surface-variant">
             {transaction.categoryName ?? "Uncategorized"}
           </p>
+          <TransactionKindBadge semantics={transaction} />
 
-          <p
-            className={`mt-1 font-display text-xl font-bold sm:hidden ${textColor}`}
-          >
-            {formatAmount(transaction.amount)}
+          <p className="mt-1 font-display text-xl font-bold sm:hidden">
+            <TransactionAmount
+              amount={transaction.amount}
+              currency={transaction.currency}
+              unofficial={transaction.currencySource === "provider_unofficial"}
+            />
           </p>
         </div>
       </div>
@@ -45,11 +47,15 @@ function TransactionItemRow({ transaction }: Props) {
         </p>
       </div>
       <div className="hidden sm:block shrink-0 text-right md:ml-6">
-        <p className={`text-xl font-display font-bold ${textColor}`}>
-          {formatAmount(transaction.amount)}
+        <p className="text-xl font-display font-bold">
+          <TransactionAmount
+            amount={transaction.amount}
+            currency={transaction.currency}
+            unofficial={transaction.currencySource === "provider_unofficial"}
+          />
         </p>
       </div>
-    </Link>
+    </ReportingCurrencyLink>
   );
 }
 
