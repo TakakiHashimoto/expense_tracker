@@ -1,4 +1,3 @@
-import { notFound } from "next/navigation";
 import { SubscriptionDashboard } from "@/features/subscriptions/components/SubscriptionDashboard";
 import { getDetectedSubscriptions } from "@/features/subscriptions/server/getDetectedSubscriptions";
 import {
@@ -8,10 +7,6 @@ import {
 } from "@/lib/reportingCalendar";
 
 export default async function SubscriptionsPage() {
-  if (process.env.NODE_ENV !== "development") {
-    notFound();
-  }
-
   // First day of the month six months before the current reporting month.
   const fromDate = monthStartDate(
     addMonths(getReportingToday().currentMonth, -6),
