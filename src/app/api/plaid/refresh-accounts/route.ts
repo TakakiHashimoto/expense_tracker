@@ -63,12 +63,15 @@ async function handlePost(req: NextRequest) {
     const { supabase, user } = await requireApiUser();
 
     // get plaid id
-    const { data: plaidItem, error: plaidError } = await preparation(() => supabase
-      .from("plaid_items")
-      .select("id, transactions_cursor")
-      .eq("user_id", user.id)
-      .eq("id", plaidItemUuid)
-      .retry(false).single());
+    const { data: plaidItem, error: plaidError } = await preparation(() =>
+      supabase
+        .from("plaid_items")
+        .select("id, transactions_cursor")
+        .eq("user_id", user.id)
+        .eq("id", plaidItemUuid)
+        .retry(false)
+        .single(),
+    );
 
     if (!plaidItem || plaidError) {
       return NextResponse.json(
@@ -80,11 +83,14 @@ async function handlePost(req: NextRequest) {
     // get access token
     const serverSupabase = createServerRoleClient();
 
-    const { data: accessToken, error: secretError } = await preparation(() => serverSupabase
-      .from("plaid_item_secrets")
-      .select("access_token")
-      .eq("plaid_item_id", plaidItem.id)
-      .retry(false).single());
+    const { data: accessToken, error: secretError } = await preparation(() =>
+      serverSupabase
+        .from("plaid_item_secrets")
+        .select("access_token")
+        .eq("plaid_item_id", plaidItem.id)
+        .retry(false)
+        .single(),
+    );
 
     if (!accessToken || secretError) {
       return NextResponse.json(
@@ -158,7 +164,8 @@ async function handlePost(req: NextRequest) {
 
       // 1. An unknown commit outcome is never overridden by recording metadata.
       if (classifiedFailure?.code === "SYNC_OUTCOME_UNCONFIRMED") {
-        const transactionUnknown = classifiedFailure.transactionOutcome === "unknown";
+        const transactionUnknown =
+          classifiedFailure.transactionOutcome === "unknown";
         return refreshFailure(
           classifiedFailure,
           transactionUnknown
@@ -171,7 +178,8 @@ async function handlePost(req: NextRequest) {
       // Legacy compatibility: the worker wraps every failure after lease
       // acquisition, so an unwrapped error never followed account work. It is
       // reported as not_completed, without any financial outcome.
-      const accountRefreshStatus = progress.accountRefreshStatus ?? "not_completed";
+      const accountRefreshStatus =
+        progress.accountRefreshStatus ?? "not_completed";
 
       // 2. Superseded synchronization. Every ambiguous commit was handled
       // above, so a transaction commit was either never attempted or confirmed
@@ -222,7 +230,12 @@ async function handlePost(req: NextRequest) {
 
       // 5. Unexpected failure: keep confirmed progress, invent nothing else.
       return refreshFailure(
-        { code: "INTERNAL_ERROR", action: "none", ...progress, accountRefreshStatus },
+        {
+          code: "INTERNAL_ERROR",
+          action: "none",
+          ...progress,
+          accountRefreshStatus,
+        },
         legacyFailureError(accountRefreshStatus),
       );
     }
@@ -230,7 +243,9 @@ async function handlePost(req: NextRequest) {
     unstable_rethrow(error);
     if (error instanceof ApiAuthError) {
       logPlaidError("authenticate", error.cause);
-      return errorResponse(error.failure, { error: "Failed to refresh accounts" });
+      return errorResponse(error.failure, {
+        error: "Failed to refresh accounts",
+      });
     }
     logPlaidError("refresh_accounts", error);
     return errorResponse(

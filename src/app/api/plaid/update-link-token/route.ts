@@ -1,7 +1,15 @@
-import { DeadlineError, preparation, providerRequest } from "@/features/plaid/server/deadline";
+import {
+  DeadlineError,
+  preparation,
+  providerRequest,
+} from "@/features/plaid/server/deadline";
 import { logPlaidError } from "@/features/plaid/server/errors";
 import { withPlaidErrorBoundary } from "../lib/error-boundary";
-import { BODY_LIMITS, readJsonObject, requestBodyFailure } from "../lib/requestBody";
+import {
+  BODY_LIMITS,
+  readJsonObject,
+  requestBodyFailure,
+} from "../lib/requestBody";
 import { errorResponse } from "../lib/errorResponse";
 import { ApiAuthError, requireApiUser } from "@/lib/auth/requireApiUser";
 import { NextRequest, NextResponse } from "next/server";
@@ -32,12 +40,15 @@ async function handlePost(request: NextRequest) {
       return NextResponse.json({ error: "Missing plaid id" }, { status: 400 });
     }
 
-    const { data: plaidItem, error: plaidItemError } = await preparation(() => supabase
-      .from("plaid_items")
-      .select("id, status")
-      .eq("user_id", user.id)
-      .eq("id", plaid_item_uuid)
-      .retry(false).single());
+    const { data: plaidItem, error: plaidItemError } = await preparation(() =>
+      supabase
+        .from("plaid_items")
+        .select("id, status")
+        .eq("user_id", user.id)
+        .eq("id", plaid_item_uuid)
+        .retry(false)
+        .single(),
+    );
 
     if (!plaidItem || plaidItemError) {
       return NextResponse.json(
@@ -50,7 +61,11 @@ async function handlePost(request: NextRequest) {
     // secret lookup, no provider request, and no reconnect recommendation.
     if (plaidItem.status === "revoked") {
       return errorResponse(
-        { code: "ITEM_REVOKED", action: "check_status", outcome: "not_applied" },
+        {
+          code: "ITEM_REVOKED",
+          action: "check_status",
+          outcome: "not_applied",
+        },
         { error: "ITEM_REVOKED" },
       );
     }
@@ -58,11 +73,15 @@ async function handlePost(request: NextRequest) {
     // fetch the access_token
     const serverSupabase = createServerRoleClient();
 
-    const { data: accessToken, error: accessTokenError } = await preparation(() => serverSupabase
-      .from("plaid_item_secrets")
-      .select("access_token")
-      .eq("plaid_item_id", plaidItem.id)
-      .retry(false).single());
+    const { data: accessToken, error: accessTokenError } = await preparation(
+      () =>
+        serverSupabase
+          .from("plaid_item_secrets")
+          .select("access_token")
+          .eq("plaid_item_id", plaidItem.id)
+          .retry(false)
+          .single(),
+    );
 
     if (accessTokenError || !accessToken) {
       return NextResponse.json(
@@ -99,19 +118,33 @@ async function handlePost(request: NextRequest) {
     if (e instanceof ApiAuthError) {
       logPlaidError("authenticate", e.cause);
       return errorResponse(e.failure, {
-        error: e.failure.code === "UNAUTHENTICATED" ? "User is not authenticated" : "Failed to find a user",
+        error:
+          e.failure.code === "UNAUTHENTICATED"
+            ? "User is not authenticated"
+            : "Failed to find a user",
       });
     }
     logPlaidError("update_link_token", e);
     const legacy = { error: "Failed to create update link token" };
 
     // 2. A dispatched Link Token request timed out: retry requests a fresh token.
-    if (providerDispatched && e instanceof DeadlineError && e.code === "PROVIDER_TIMEOUT") {
-      return errorResponse({ code: "PROVIDER_TIMEOUT", action: "retry", outcome: "unknown" }, legacy);
+    if (
+      providerDispatched &&
+      e instanceof DeadlineError &&
+      e.code === "PROVIDER_TIMEOUT"
+    ) {
+      return errorResponse(
+        { code: "PROVIDER_TIMEOUT", action: "retry", outcome: "unknown" },
+        legacy,
+      );
     }
     // 3. Anything else. Before dispatch no Link Token was requested.
     return errorResponse(
-      { code: "INTERNAL_ERROR", action: "none", ...(providerDispatched ? {} : { outcome: "not_applied" as const }) },
+      {
+        code: "INTERNAL_ERROR",
+        action: "none",
+        ...(providerDispatched ? {} : { outcome: "not_applied" as const }),
+      },
       legacy,
     );
   }
