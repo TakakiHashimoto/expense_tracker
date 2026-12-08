@@ -1,6 +1,6 @@
 import { HeartPulse, SquarePen, Trash } from "lucide-react";
 import { BudgetAnalysis } from "../types";
-import { formatCurrency } from "@/features/accounts/lib/formatCurrency";
+import { formatMoney } from "@/lib/money/format";
 
 type Props = {
   budget: BudgetAnalysis;
@@ -9,7 +9,8 @@ type Props = {
 };
 
 function BudgetCard({ budget, onEditClick, onDeleteClick }: Props) {
-  const status = budget.isOverSpending
+  // Decisions come from SQL NUMERIC (is_over_budget = spent > amount).
+  const status = budget.isOverBudget
     ? "Over Spending"
     : budget.percentUsed > 80
       ? "Warning"
@@ -22,8 +23,12 @@ function BudgetCard({ budget, onEditClick, onDeleteClick }: Props) {
         ? "text-yellow-500 bg-yellow-500/10"
         : "text-tertiary bg-tertiary/10";
 
-  const displayPercent = Math.min(budget.percentUsed, 100);
+  // Progress bar is bounded to [0, 100] for display only; the reported
+  // percentage and amounts are shown unmodified.
+  const displayPercent = Math.min(Math.max(budget.percentUsed, 0), 100);
   const usageBar = `${displayPercent}%`;
+  const { currency } = budget;
+
   return (
     <div className="glass-panel p-5 rounded-3xl emerald-glow transition-all duration-300">
       <div className="flex justify-between items-start mb-8">
@@ -40,7 +45,7 @@ function BudgetCard({ budget, onEditClick, onDeleteClick }: Props) {
             className="bg-primary rounded-full p-2 cursor-pointer hover:shadow-primary/30 transition-all"
             onClick={() => onEditClick(budget)}
             type="button"
-            aria-label={`Edit ${budget.category.name} budget`}
+            aria-label={`Edit ${budget.categoryName} budget`}
           >
             <SquarePen size={25} />
           </button>
@@ -48,24 +53,30 @@ function BudgetCard({ budget, onEditClick, onDeleteClick }: Props) {
             className="bg-tertiary rounded-full p-2 cursor-pointer hover:shadow-primary/30 transition-all"
             onClick={() => onDeleteClick(budget)}
             type="button"
-            aria-label={`Delete ${budget.category.name} budget`}
+            aria-label={`Delete ${budget.categoryName} budget`}
           >
             <Trash size={25} />
           </button>
         </div>
       </div>
       <h3 className="font-headline-md text-headline-md text-on-surface mb-1">
-        {budget.category.name ?? "Unknown"}
+        {budget.categoryName ?? "Unknown"}
       </h3>
 
       <div className="flex items-baseline gap-1 mb-2">
         <span className="font-display-xl text-[2rem] text-on-surface">
-          {formatCurrency("CAD", budget.spent)}
+          {formatMoney(budget.spent, currency)}
         </span>
         <span className="text-slate-muted font-body-md">
-          / {formatCurrency("CAD", budget.amount)}
+          / {formatMoney(budget.amount, currency)}
         </span>
       </div>
+      {budget.refunds > 0 && (
+        <p className="text-xs text-slate-muted mb-2">
+          {formatMoney(budget.grossExpense, currency)} spent −{" "}
+          {formatMoney(budget.refunds, currency)} refunds
+        </p>
+      )}
       <div className="w-full h-2 bg-surface-container-highest rounded-full overflow-hidden mb-4">
         <div
           className={`h-full bg-primary rounded-full shadow-[0_0_8px_rgba(78,222,163,0.4)]`}
@@ -75,9 +86,18 @@ function BudgetCard({ budget, onEditClick, onDeleteClick }: Props) {
       <div className="flex justify-between text-label-bold font-label-bold">
         <span className="text-slate-muted">{budget.percentUsed}% Used</span>
         <span className="text-on-surface">
-          {formatCurrency("CAD", budget.remaining)} Remaining
+          {budget.remaining >= 0
+            ? `${formatMoney(budget.remaining, currency)} Remaining`
+            : `${formatMoney(-budget.remaining, currency)} Over`}
         </span>
       </div>
+      {(budget.pendingCount > 0 || budget.unclassifiedCount > 0) && (
+        <p className="mt-3 text-xs text-slate-muted">
+          {budget.pendingCount > 0 && `Includes ${budget.pendingCount} pending. `}
+          {budget.unclassifiedCount > 0 &&
+            `${budget.unclassifiedCount} unclassified ${budget.categoryName} transaction${budget.unclassifiedCount === 1 ? "" : "s"} (${formatMoney(budget.unclassifiedOutflow, currency)} out) not counted.`}
+        </p>
+      )}
     </div>
   );
 }

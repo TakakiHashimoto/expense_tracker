@@ -10,54 +10,26 @@ import { deleteBudget, updateBudget } from "../actions";
 import { toast } from "sonner";
 import { useRouter } from "next/navigation";
 import DeleteBudgetModal from "../components/DeleteBudgetModal";
+import ReportingCurrencySwitcher from "@/features/reporting/components/ReportingCurrencySwitcher";
+import type { ReportingCurrency } from "@/lib/money/currency";
+import { addMonths, formatMonthLabel } from "@/lib/reportingCalendar";
 
-type Props = { budgets: BudgetAnalysis[]; month: string };
-
-const monthMapping: Record<string, string> = {
-  "01": "Jan",
-  "02": "Feb",
-  "03": "Mar",
-  "04": "Apr",
-  "05": "May",
-  "06": "Jun",
-  "07": "Jul",
-  "08": "Aug",
-  "09": "Sep",
-  "10": "Oct",
-  "11": "Nov",
-  "12": "Dec",
+type Props = {
+  budgets: BudgetAnalysis[];
+  /** YYYY-MM */
+  month: string;
+  currency: ReportingCurrency;
+  otherCurrencyBudgets: { currency: string; count: number }[];
+  timeZone: string;
 };
 
-function getNextMonth(input: string) {
-  // We want "2026-09" like this
-  const [year, month] = input.split("-");
-  const nextMonth = Number(month) + 1;
-
-  if (nextMonth > 12) {
-    return `${Number(year) + 1}-01`;
-  }
-
-  return `${year}-${String(nextMonth).padStart(2, "0")}`;
-}
-
-function getPrevMonth(input: string) {
-  const [year, month] = input.split("-");
-  const nextMonth = Number(month) - 1;
-
-  if (nextMonth < 1) {
-    return `${Number(year) - 1}-12`;
-  }
-
-  return `${year}-${String(nextMonth).padStart(2, "0")}`;
-}
-
-function formatDate(input: string) {
-  const [year, month] = input.split("-");
-  const displayMonth = monthMapping[month];
-  return `${displayMonth} ${year}`;
-}
-
-function BudgetDisplayPageClient({ budgets, month }: Props) {
+function BudgetDisplayPageClient({
+  budgets,
+  month,
+  currency,
+  otherCurrencyBudgets,
+  timeZone,
+}: Props) {
   const [selectedBudget, setSelectedBudget] = useState<BudgetAnalysis | null>(
     null,
   );
@@ -68,9 +40,9 @@ function BudgetDisplayPageClient({ budgets, month }: Props) {
   const [isUpdating, setIsUpdating] = useState(false);
   const [isDeleting, setIsDeleting] = useState(false);
 
-  const nextMonth = getNextMonth(month);
-  const prevMonth = getPrevMonth(month);
-  const formattedDate = formatDate(month);
+  const nextMonth = addMonths(month, 1);
+  const prevMonth = addMonths(month, -1);
+  const formattedDate = formatMonthLabel(month);
 
   const router = useRouter();
 
@@ -157,14 +129,14 @@ function BudgetDisplayPageClient({ budgets, month }: Props) {
 
         <div className="flex items-center gap-1 bg-surface-container-low border border-white/10 rounded-xl p-1.5 shadow-sm">
           <Link
-            href={`/budgets?month=${prevMonth}`}
+            href={`/budgets?month=${prevMonth}&currency=${currency}`}
             className="w-9 h-9 rounded-lg flex items-center justify-center text-slate-muted hover:text-on-surface hover:bg-surface-container-high transition-colors"
             aria-label="Previous Month"
           >
             <CircleChevronLeft className="material-symbols-outlined text-[20px]" />
           </Link>
           <Link
-            href={`/budgets?month=${month}`}
+            href={`/budgets?month=${month}&currency=${currency}`}
             className="flex items-center gap-2 px-3"
           >
             <Calendar className="material-symbols-outlined text-primary text-[18px]" />
@@ -173,7 +145,7 @@ function BudgetDisplayPageClient({ budgets, month }: Props) {
             </span>
           </Link>
           <Link
-            href={`/budgets?month=${nextMonth}`}
+            href={`/budgets?month=${nextMonth}&currency=${currency}`}
             className="w-9 h-9 rounded-lg flex items-center justify-center text-slate-muted hover:text-on-surface hover:bg-surface-container-high transition-colors"
             aria-label="Next Month"
           >
@@ -181,10 +153,25 @@ function BudgetDisplayPageClient({ budgets, month }: Props) {
           </Link>
         </div>
 
-        <Link href={"/budgets/create-budget"} className="btn-primary">
+        <Link
+          href={`/budgets/create-budget?month=${month}&currency=${currency}`}
+          className="btn-primary"
+        >
           <span className="material-symbols-outlined">add</span>
           Add Budget
         </Link>
+      </div>
+
+      <div className="mb-6 flex flex-col gap-2">
+        <ReportingCurrencySwitcher currency={currency} />
+        <p className="text-xs text-slate-muted">
+          {currency} budgets compared with {currency} transactions only (net of refunds,
+          excluding transfers and unclassified) · dates by posted date in {timeZone}. Historical currency may be inferred from account records, including the former CAD default.
+          {otherCurrencyBudgets.length > 0 &&
+            ` · other budgets this month: ${otherCurrencyBudgets
+              .map((entry) => `${entry.currency} ${entry.count}`)
+              .join(", ")}`}
+        </p>
       </div>
 
       <div className="grid w-full grid-cols-1 gap-3 md:grid-cols-2 xl:grid-cols-3">

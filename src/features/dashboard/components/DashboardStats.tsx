@@ -5,15 +5,17 @@ type DashboardStatsProps = {
     | "monthly-spending"
     | "today-total"
     | "monthly-income"
-    | "recent-activities";
+    | "income-minus-spending";
+  /** Short qualifier under the value (e.g. refunds exceed spending). */
+  note?: string | null;
 };
 
-function DashboardStats({ title, value, type }: DashboardStatsProps) {
+function DashboardStats({ title, value, type, note }: DashboardStatsProps) {
   const textColor = {
     "monthly-spending": "text-tertiary",
     "monthly-income": "text-primary",
     "today-total": "text-yellow-400/90",
-    "recent-activities": "text-secondary",
+    "income-minus-spending": "text-secondary",
   };
   return (
     <div className="flex flex-col bg-surface-container-low p-6 rounded-2xl relative overflow-hidden group shadow-lg">
@@ -24,6 +26,7 @@ function DashboardStats({ title, value, type }: DashboardStatsProps) {
       <p className={`text-3xl font-bold ${textColor[type]} tracking-tighter`}>
         {value}
       </p>
+      {note && <p className="mt-1 text-xs text-on-surface-variant">{note}</p>}
     </div>
   );
 }

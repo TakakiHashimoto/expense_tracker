@@ -21,7 +21,11 @@ it("succeeds only with a returned affected row, scoped to owner and active row",
   expect(url).toContain("id=eq.transaction"); expect(url).toContain("select=id");
   expect(new Headers(init.headers).get("prefer")).toContain("return=representation");
   expect(JSON.parse(init.body)).toEqual({ category_id: null, category_source: "manual" });
-  expect(mocks.revalidate).toHaveBeenCalledTimes(2);
+  // A category change moves money between categories and budgets, so every
+  // financial view that aggregates it is revalidated.
+  expect(mocks.revalidate.mock.calls.map(([path]) => path)).toEqual([
+    "/transactions/transaction", "/transactions", "/dashboard", "/budgets",
+  ]);
 });
 it.each(["removed pending", "nonexistent", "cross-user"])("rejects zero affected rows for %s", async () => {
   mocks.fetch.mockResolvedValue(Response.json([]));

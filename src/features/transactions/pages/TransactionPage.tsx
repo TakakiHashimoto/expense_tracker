@@ -1,4 +1,7 @@
-import { formatAmount, formatValue } from "@/lib/formatValue";
+import { formatMoney } from "@/lib/money/format";
+import { addMonths, formatMonthLabel } from "@/lib/reportingCalendar";
+import ReportingCurrencySwitcher from "@/features/reporting/components/ReportingCurrencySwitcher";
+import FinancialDisclosures from "@/features/reporting/components/FinancialDisclosures";
 import {
   TransactionFilters,
   TransactionItem,
@@ -25,8 +28,6 @@ type Props = {
   q: string;
 };
 
-type Title = "Net" | "Income" | "Spending";
-
 const dateMonthMap: Record<string, string> = {
   "01": "Jan",
   "02": "Feb",
@@ -41,35 +42,6 @@ const dateMonthMap: Record<string, string> = {
   "11": "Nov",
   "12": "Dec",
 };
-
-function getNextMonth(input: string) {
-  // We want "2026-09" like this
-  const [year, month] = input.split("-");
-  const nextMonth = Number(month) + 1;
-
-  if (nextMonth > 12) {
-    return `${Number(year) + 1}-01`;
-  }
-
-  return `${year}-${String(nextMonth).padStart(2, "0")}`;
-}
-
-function getPrevMonth(input: string) {
-  const [year, month] = input.split("-");
-  const nextMonth = Number(month) - 1;
-
-  if (nextMonth < 1) {
-    return `${Number(year) - 1}-12`;
-  }
-
-  return `${year}-${String(nextMonth).padStart(2, "0")}`;
-}
-
-function formatDate(input: string) {
-  const [year, month] = input.split("-");
-  const displayMonth = dateMonthMap[month];
-  return `${displayMonth} ${year}`;
-}
 
 function convertDate(postedDate: string) {
   const [, monthNum, day] = postedDate.split("-");
@@ -89,10 +61,13 @@ function TransactionPageClient({ transactions, filters, month, q }: Props) {
     );
   }
 
+  const reportingCurrency = transactions.currency;
+
   function buildMonthHref(targetMonth: string) {
     const params = new URLSearchParams();
 
     params.set("month", targetMonth);
+    params.set("currency", reportingCurrency);
 
     if (filters.type !== "all") {
       params.set("type", filters.type);
@@ -114,6 +89,7 @@ function TransactionPageClient({ transactions, filters, month, q }: Props) {
     const params = new URLSearchParams();
 
     params.set("month", month);
+    params.set("currency", reportingCurrency);
 
     if (filters.type !== "all") {
       params.set("type", filters.type);
@@ -145,15 +121,36 @@ function TransactionPageClient({ transactions, filters, month, q }: Props) {
     dateMap.set(postedDate, currentGroup);
   }
 
-  const transactionStatsMap: { title: Title; amount: string }[] = [
-    { title: "Net", amount: formatValue(transactions.summary.net, "money") },
-    { title: "Income", amount: formatAmount(transactions.summary.income) },
-    { title: "Spending", amount: formatAmount(transactions.summary.expense) },
+  const { report, currency } = transactions;
+  const summary = report.summary;
+  const transactionStatsMap = [
+    {
+      title: "Income",
+      amount: formatMoney(summary.income, currency),
+      tone: "income" as const,
+    },
+    {
+      title: "Net Spending",
+      amount: formatMoney(summary.netSpending, currency),
+      tone: "spending" as const,
+      note:
+        summary.refunds > 0
+          ? `${formatMoney(summary.grossExpense, currency)} spent − ${formatMoney(summary.refunds, currency)} refunds`
+          : null,
+    },
+    {
+      title: "Income − Spending",
+      amount: formatMoney(summary.incomeMinusSpending, currency, {
+        signDisplay: "exceptZero",
+      }),
+      tone: "neutral" as const,
+      note: `Net cash movement incl. transfers & unclassified: ${formatMoney(summary.netCashFlow, currency, { signDisplay: "exceptZero" })}`,
+    },
   ];
 
-  const prevMonth = getPrevMonth(month);
-  const nextMonth = getNextMonth(month);
-  const formattedDate = formatDate(month);
+  const prevMonth = addMonths(month, -1);
+  const nextMonth = addMonths(month, 1);
+  const formattedDate = formatMonthLabel(month);
 
   const hasActiveFilter = q !== "" || filters.type !== "all";
   const { page, totalPages } = transactions.pagination;
@@ -175,15 +172,23 @@ function TransactionPageClient({ transactions, filters, month, q }: Props) {
         </p>
       </section>
 
+      <ReportingCurrencySwitcher currency={currency} />
       <section className="grid grid-cols-1 md:grid-cols-3 gap-6">
         {transactionStatsMap.map((item) => (
           <TransactionStats
             key={item.title}
             title={item.title}
             amount={item.amount}
+            tone={item.tone}
+            note={item.note}
           />
         ))}
       </section>
+      <FinancialDisclosures
+        report={report}
+        timeZone={transactions.timeZone}
+        reviewHref={`/transactions?month=${month}&type=unclassified&currency=${currency}`}
+      />
       <section className="flex flex-col gap-6 items-center justify-between">
         <div className="flex lg:flex-row flex-col justify-between items-center w-full gap-3">
           <div className="flex items-center gap-1 bg-surface-container-low border border-white/10 rounded-xl p-1.5 shadow-sm w-full justify-center">

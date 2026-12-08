@@ -12,9 +12,11 @@ import {
   Menu,
   X,
 } from "lucide-react";
-import Link from "next/link";
+import ReportingCurrencyLink from "@/features/reporting/components/ReportingCurrencyLink";
 import { usePathname } from "next/navigation";
 import { useState } from "react";
+
+
 
 const activeClass = "bg-emerald-500/10 text-emerald-400 rounded-xl";
 const inactiveClass =
@@ -73,48 +75,48 @@ function DashboardSidebarClient({
           </button>
         </div>
         <nav className="flex flex-col gap-2" onClick={() => setIsOpen(false)}>
-          <Link
+          <ReportingCurrencyLink
             className={`flex items-center gap-3 px-4 py-3 ${pathname === "/dashboard" ? activeClass : inactiveClass}   font-semibold transition-all duration-300 ease-in-out active:scale-95`}
             href="/dashboard"
           >
             <LayoutDashboard className="material-symbols-outlined" />
             <span>Dashboard</span>
-          </Link>
-          <Link
+          </ReportingCurrencyLink>
+          <ReportingCurrencyLink
             className={`flex items-center gap-3 px-4 py-3 ${pathname === "/transactions" ? activeClass : inactiveClass} transition-all duration-300 ease-in-out active:scale-95 `}
             href="/transactions"
           >
             <Receipt className="material-symbols-outlined" />
             <span>Transactions</span>
-          </Link>
-          <Link
+          </ReportingCurrencyLink>
+          <ReportingCurrencyLink
             className={`flex items-center gap-3 px-4 py-3 ${pathname === "/accounts" ? activeClass : inactiveClass}  transition-all duration-300 ease-in-out active:scale-95 `}
             href="/accounts"
           >
             <Wallet className="material-symbols-outlined" />
             <span>Accounts</span>
-          </Link>
-          <Link
+          </ReportingCurrencyLink>
+          <ReportingCurrencyLink
             className={`flex items-center gap-3 px-4 py-3 ${pathname === "/budgets" ? activeClass : inactiveClass}  transition-all duration-300 ease-in-out active:scale-95 `}
             href="/budgets"
           >
             <BadgeDollarSign className="material-symbols-outlined" />
             <span>Budgets</span>
-          </Link>
-          <Link
+          </ReportingCurrencyLink>
+          <ReportingCurrencyLink
             className={`flex items-center gap-3 px-4 py-3 ${pathname === "/subscription" ? activeClass : inactiveClass}  transition-all duration-300 ease-in-out active:scale-95 `}
             href="/subscription"
           >
             <CalendarSync className="material-symbols-outlined" />
             <span>Subscription</span>
-          </Link>
-          <Link
+          </ReportingCurrencyLink>
+          <ReportingCurrencyLink
             className={`flex items-center gap-3 px-4 py-3 ${pathname === "/setting-page" ? activeClass : inactiveClass}  transition-all duration-300 ease-in-out active:scale-95 `}
             href="/setting-page"
           >
             <Settings className="material-symbols-outlined" />
             <span>Settings</span>
-          </Link>
+          </ReportingCurrencyLink>
         </nav>
         <div className="mt-auto">
           <div className="p-4 rounded-2xl bg-surface-container-low flex items-center gap-3">

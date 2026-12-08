@@ -1,11 +1,13 @@
+import { hasValidMinorUnits } from "@/lib/money/currency";
 import type { TransactionInput } from "../domain/types";
 import type { SubscriptionDbRow } from "./getSubscriptionTransactions";
 
 export function toTransactionInput(
   row: SubscriptionDbRow,
 ): TransactionInput | null {
-  // 1. Accountから通貨情報を取得
-  const currency = row.account?.currency?.toUpperCase();
+  // 1. 取引自体の通貨 (transaction-level; account-inferred for history).
+  //    Unknown currency (null) is skipped, never assumed.
+  const currency = row.currency?.toUpperCase();
 
   // 2. MVPで対応する通貨の換算倍率
   let scale: number;
@@ -38,7 +40,7 @@ export function toTransactionInput(
   // 5. 不正確な金額の変換を防ぐ
   if (
     !Number.isSafeInteger(amountMinor) ||
-    Math.abs(scaled - amountMinor) > 1e-7
+    !hasValidMinorUnits(row.amount, currency)
   ) {
     return null;
   }

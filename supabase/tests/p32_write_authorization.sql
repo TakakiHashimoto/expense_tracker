@@ -107,7 +107,10 @@ BEGIN
                 target_table = 'public.transactions'
                 AND target_column IN (
                     'category_id',
-                    'category_source'
+                    'category_source',
+                    -- FC (20261208055849): user kind override; values are
+                    -- limited by the transactions_guard_kind_override trigger.
+                    'transaction_kind_override'
                 );
 
             IF has_column_privilege(

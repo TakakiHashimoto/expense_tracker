@@ -59,6 +59,10 @@ export async function persistSyncResult({
       account_id: item.account_id,
       pending_transaction_id: item.pending_transaction_id ?? null,
       amount,
+      // Transaction-level currency (may differ from the account currency).
+      // Both null = unknown; the commit stores it as unknown, never as CAD.
+      iso_currency_code: item.iso_currency_code ?? null,
+      unofficial_currency_code: item.unofficial_currency_code ?? null,
       category_kind: category.kind,
       category_name: category.name,
 

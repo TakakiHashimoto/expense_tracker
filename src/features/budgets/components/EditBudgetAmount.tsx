@@ -1,7 +1,7 @@
 import { Check, X } from "lucide-react";
 import { BudgetAnalysis } from "../types";
 import { useState } from "react";
-import { formatCurrency } from "@/features/accounts/lib/formatCurrency";
+import { formatMoney } from "@/lib/money/format";
 
 type Props = {
   onClose: () => void;
@@ -67,7 +67,7 @@ function EditBudgetAmount({ onClose, onUpdate, budget, isUpdating }: Props) {
                   className="font-label-bold text-label-bold text-on-surface uppercase tracking-wider"
                   id="modal-category-name"
                 >
-                  {budget.category.name}
+                  {budget.categoryName}
                 </p>
                 <p className="text-xs text-muted">Current Limit</p>
               </div>
@@ -77,7 +77,7 @@ function EditBudgetAmount({ onClose, onUpdate, budget, isUpdating }: Props) {
                 className="text-lg sm:font-headline-md text-headline-md text-on-surface font-bold"
                 id="modal-current-spent"
               >
-                {formatCurrency("CAD", budget.amount)}
+                {formatMoney(budget.amount, budget.currency)}
               </span>
             </div>
           </div>
@@ -86,27 +86,27 @@ function EditBudgetAmount({ onClose, onUpdate, budget, isUpdating }: Props) {
               className="block text-label-bold font-label-bold text-on-surface mb-2 tracking-wide uppercase"
               htmlFor="budget-amount-input"
             >
-              New Budget Limit (CAD)
+              New Budget Limit ({budget.currency})
             </label>
             <div className="relative rounded-2xl shadow-sm">
               <div className="pointer-events-none absolute inset-y-0 left-0 flex items-center pl-4">
-                <span className="text-muted text-xl font-bold font-mono">
-                  $
+                <span className="text-muted text-sm font-bold font-mono">
+                  {budget.currency}
                 </span>
               </div>
               <input
-                className="block w-full rounded-2xl bg-surface-container-low border border-white/10 pl-9 pr-12 py-3.5 text-headline-md font-bold text-on-surface placeholder-muted focus:border-primary focus:ring-2 focus:ring-primary/20 focus:outline-none transition-all"
+                className="block w-full rounded-2xl bg-surface-container-low border border-white/10 pl-14 pr-12 py-3.5 text-headline-md font-bold text-on-surface placeholder-muted focus:border-primary focus:ring-2 focus:ring-primary/20 focus:outline-none transition-all"
                 id="budget-amount-input"
-                min="0.01"
+                min={budget.currency === "JPY" ? "1" : "0.01"}
                 placeholder="0"
-                step="50"
+                step={budget.currency === "JPY" ? "1" : "0.01"}
                 type="number"
                 value={amountInput}
                 onChange={(e) => setAmountInput(e.target.value)}
               />
               <div className="pointer-events-none absolute inset-y-0 right-0 flex items-center pr-4">
                 <span className="text-muted text-xs font-semibold uppercase tracking-wider">
-                  CAD
+                  {budget.currency}
                 </span>
               </div>
             </div>

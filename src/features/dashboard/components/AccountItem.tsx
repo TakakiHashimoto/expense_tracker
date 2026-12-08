@@ -1,4 +1,4 @@
-import Link from "next/link";
+import ReportingCurrencyLink from "@/features/reporting/components/ReportingCurrencyLink";
 import { DashboardAccount } from "../type";
 
 type Props = { account: DashboardAccount };
@@ -11,7 +11,7 @@ function AccountItem({ account }: Props) {
   const institutionName = account.institutionName ?? "Linked institution";
 
   return (
-    <Link
+    <ReportingCurrencyLink
       href={`/accounts/${account.id}`}
       className="group rounded-3xl border border-outline-variant/10 bg-surface-container-low p-6 shadow-sm transition-all duration-300 hover:-translate-y-1 hover:bg-white/3 hover:shadow-xl"
     >
@@ -67,7 +67,7 @@ function AccountItem({ account }: Props) {
           </span>
         </div>
       </div>
-    </Link>
+    </ReportingCurrencyLink>
   );
 }
 

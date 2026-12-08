@@ -1,18 +1,12 @@
-// this page is for each recent transaction item, such "starbuck foods -$4"
-
-// how to get category ?
+// One recent transaction row, e.g. "Starbucks  −$4.75".
 import formatTransactionDate from "@/lib/formatTransactionDate";
-import { formatAmount } from "@/lib/formatValue";
-import Link from "next/link";
+import ReportingCurrencyLink from "@/features/reporting/components/ReportingCurrencyLink";
+import type { RecentTransaction } from "../type";
+import { amountDirection } from "@/features/transactions/domain/transactionKind";
+import TransactionAmount from "@/features/transactions/components/TransactionAmount";
+import TransactionKindBadge from "@/features/transactions/components/TransactionKindBadge";
 
-type RecentTransactionItemProp = {
-  id: string;
-  shop: string;
-  category: string | null;
-  categoryKind: "income" | "expense" | null;
-  date: string;
-  amount: number;
-};
+type RecentTransactionItemProp = { transaction: RecentTransaction };
 
 const categoryIcons: Record<string, string> = {
   Bills: "receipt_long",
@@ -25,58 +19,52 @@ const categoryIcons: Record<string, string> = {
   Transport: "directions_car",
 };
 
-function RecentTransactionItem({
-  id,
-  shop,
-  category,
-  categoryKind,
-  date,
-  amount,
-}: RecentTransactionItemProp) {
-  const isIncome = categoryKind === "income" || amount > 0;
-  const icon = category ? categoryIcons[category] : null;
+function RecentTransactionItem({ transaction }: RecentTransactionItemProp) {
+  // Direction comes from the amount sign only (FC1-B06).
+  const isInflow = amountDirection(transaction.amount) === "inflow";
+  const icon = transaction.categoryName
+    ? categoryIcons[transaction.categoryName]
+    : null;
 
   return (
-    <Link
-      href={`/transactions/${id}`}
+    <ReportingCurrencyLink
+      href={`/transactions/${transaction.id}`}
       className="flex items-center justify-between group cursor-pointer hover:bg-white/5 p-2 -mx-2 rounded-xl transition-colors"
     >
       <div className="flex items-center gap-4 min-w-0">
         <div
           className={`w-12 h-12 rounded-2xl flex shrink-0 items-center justify-center transition-all ${
-            isIncome
+            isInflow
               ? "bg-primary-container/20 group-hover:bg-primary-container/30"
               : "bg-surface-container-highest group-hover:bg-surface-container-high"
           }`}
         >
           <span
             className={`material-symbols-outlined ${
-              isIncome ? "text-primary" : "text-on-surface-variant"
+              isInflow ? "text-primary" : "text-on-surface-variant"
             }`}
           >
-            {isIncome ? "payments" : (icon ?? "receipt_long")}
+            {isInflow ? "payments" : (icon ?? "receipt_long")}
           </span>
         </div>
         <div className="min-w-0">
-          <p className="font-bold text-slate-100 truncate">{shop}</p>
+          <p className="font-bold text-slate-100 truncate">{transaction.name}</p>
           <p className="text-xs text-on-surface-variant truncate">
-            {category ?? "Uncategorized"} • {formatTransactionDate(date)}
+            {transaction.categoryName ?? "Uncategorized"} •{" "}
+            {formatTransactionDate(transaction.postedDate)}
           </p>
+          <TransactionKindBadge semantics={transaction} />
         </div>
       </div>
       <div className="text-right shrink-0 pl-4">
-        <p
-          className={`font-bold ${isIncome ? "text-primary" : "text-tertiary"}`}
-        >
-          {isIncome ? "+" : "-"}
-          {formatAmount(amount)}
-        </p>
-        {/* Later will add if pending: "pending": "approved" */}
-        {/* <p className="text-[10px] text-on-surface-variant uppercase tracking-tighter font-semibold">
-          Approved
-        </p> */}
+        <TransactionAmount
+          amount={transaction.amount}
+          currency={transaction.currency}
+          unofficial={transaction.currencySource === "provider_unofficial"}
+          className="font-bold"
+        />
       </div>
-    </Link>
+    </ReportingCurrencyLink>
   );
 }
 

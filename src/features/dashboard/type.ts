@@ -1,30 +1,13 @@
-export type Transaction = {
-  id: string;
-  account_id: string;
-  category_id: string | null;
-  posted_date: string;
-  amount: number;
-  merchant: string | null;
-  note: string | null;
-};
+import type { FinancialReport } from "@/features/reporting/financialReport";
+import type { TransactionSemantics } from "@/features/transactions/domain/transactionSemantics";
+import type { ReportingCurrency } from "@/lib/money/currency";
 
-export type TransactionRow = Transaction & {
-  category: { name: string; kind: "income" | "expense" } | null;
-};
-
-export type RecentTransaction = {
+export type RecentTransaction = TransactionSemantics & {
   id: string;
   name: string;
   amount: number;
   postedDate: string;
   categoryName: string | null;
-  categoryKind: "income" | "expense" | null;
-};
-
-export type SpendingByCategory = {
-  categoryName: string;
-  amount: number;
-  percentage: number;
 };
 
 export type DashboardAccount = {
@@ -44,14 +27,16 @@ export type DashboardData =
   | {
       ok: true;
       hasPlaidItems: true;
-      stats: {
-        monthlySpending: number;
-        monthlyIncome: number;
-        todayTotal: number;
-        recentActivities: number;
-      };
+      currency: ReportingCurrency;
+      timeZone: string;
+      /** YYYY-MM of the reporting month. */
+      month: string;
+      todayDate: string;
+      /** Month-to-date report (posted_date in the current reporting month). */
+      monthReport: FinancialReport;
+      /** Report for the current reporting day only. */
+      todayReport: FinancialReport;
       recentTransactions: RecentTransaction[];
-      spendingByCategory: SpendingByCategory[];
       accounts: DashboardAccount[];
     }
   | { ok: false; error: string };

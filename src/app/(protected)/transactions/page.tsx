@@ -4,7 +4,12 @@ import {
   parseTransactionTypeFilter,
   parseTransactionTypeSort,
 } from "@/features/transactions/types";
-import { getDashboardDateRange } from "@/lib/dateRanges";
+import { parseReportingCurrency } from "@/lib/money/currency";
+import {
+  getReportingToday,
+  monthStartDate,
+  parseYearMonth,
+} from "@/lib/reportingCalendar";
 import { redirect } from "next/navigation";
 
 type Props = {
@@ -14,34 +19,9 @@ type Props = {
     sort?: string;
     month?: string | string[];
     page?: string;
+    currency?: string | string[];
   }>;
 };
-
-function parseMonthParam(input: string): string | null {
-  // validate YYYY-MM
-  if (!/^\d{4}-\d{2}$/.test(input)) {
-    return null;
-  }
-  // validate month 01-12
-  const [year, month] = input.split("-");
-  //year is 1 < year < 9999 and 01 < month < 12
-  const numYear = Number(year);
-  const numMonth = Number(month);
-
-  // validate year
-  if (numYear < 1 || numYear > 9999) {
-    return null;
-  }
-
-  // validate month
-  if (!(numMonth <= 12 && numMonth >= 1)) {
-    return null;
-  }
-
-  const displayMonth = numMonth;
-
-  return `${year}-${String(displayMonth).padStart(2, "0")}-01`;
-}
 
 async function TransactionPage({ searchParams }: Props) {
   // This is how Nexjs catches the params
@@ -50,29 +30,24 @@ async function TransactionPage({ searchParams }: Props) {
     type: parseTransactionTypeFilter(params.type),
     sort: parseTransactionTypeSort(params.sort),
   };
+  const currency = parseReportingCurrency(params.currency);
 
   const normalizedQuery = params.q?.trim().toLowerCase() || "";
 
-  const selectedMonth = params.month;
+  const selectedMonth = parseYearMonth(params.month);
 
-  const range = getDashboardDateRange();
-  const thisMonthStart = range.monthStartDate.slice(0, 7); // 2026-09
-
-  if (typeof selectedMonth !== "string" || !selectedMonth) {
-    redirect(`/transactions?month=${thisMonthStart}`);
-  }
-
-  const transactionMonth = parseMonthParam(selectedMonth);
-  // if undefined, this month
-  if (!transactionMonth) {
-    redirect(`/transactions?month=${thisMonthStart}`);
+  // An absent or invalid month opens the current reporting month.
+  if (!selectedMonth) {
+    const { currentMonth } = getReportingToday();
+    redirect(`/transactions?month=${currentMonth}&currency=${currency}`);
   }
 
   const transactions = await getTransactionPageData({
     filters,
     q: normalizedQuery,
-    month: transactionMonth,
+    month: monthStartDate(selectedMonth),
     page: params.page,
+    currency,
   });
 
   if (
@@ -83,6 +58,7 @@ async function TransactionPage({ searchParams }: Props) {
     const redirectParams = new URLSearchParams();
 
     redirectParams.set("month", selectedMonth);
+    redirectParams.set("currency", currency);
 
     if (filters.type !== "all") {
       redirectParams.set("type", filters.type);

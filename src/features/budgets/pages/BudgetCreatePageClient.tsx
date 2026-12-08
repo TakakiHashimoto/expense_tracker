@@ -6,18 +6,34 @@ import { useState } from "react";
 import SelectCategoryButton from "../components/SelectCategoryButton";
 import { addBudget } from "../actions";
 import { toast } from "sonner";
+import type { MonthOption } from "@/lib/reportingCalendar";
+import {
+  REPORTING_CURRENCIES,
+  type ReportingCurrency,
+} from "@/lib/money/currency";
 
-type Props = { categories: Categories[] };
+type Props = {
+  categories: Categories[];
+  /** Explicit year-month choices ("2027-01-01" = January 2027). */
+  monthOptions: MonthOption[];
+  defaultMonth: string;
+  defaultCurrency: ReportingCurrency;
+};
 
-function BudgetCreatePageClient({ categories }: Props) {
+function BudgetCreatePageClient({
+  categories,
+  monthOptions,
+  defaultMonth,
+  defaultCurrency,
+}: Props) {
   const [selectedCategoryId, setSelectedCategoryId] = useState<string | null>(
     null,
   );
 
-  const today = new Date();
-
   const [amount, setAmount] = useState<string>("");
-  const [month, setMonth] = useState<number>(today.getMonth() + 1);
+  // A full "YYYY-MM-01" value: the year is never taken from the browser clock.
+  const [month, setMonth] = useState<string>(defaultMonth);
+  const [currency, setCurrency] = useState<ReportingCurrency>(defaultCurrency);
   const [isAdding, setIsAdding] = useState<boolean>(false);
 
   const router = useRouter();
@@ -31,14 +47,14 @@ function BudgetCreatePageClient({ categories }: Props) {
       });
       return;
     }
-    const formattedMonth = `${today.getFullYear()}-${String(month).padStart(2, "0")}-01`;
-    const selectedMonth = formattedMonth.slice(0, 7);
+    const selectedMonth = month.slice(0, 7);
     try {
       setIsAdding(true);
       const result = await addBudget({
         categoryId: selectedCategoryId,
         amount: Number(amount),
-        month: formattedMonth,
+        month,
+        currency,
       });
 
       if (!result.ok) {
@@ -47,7 +63,7 @@ function BudgetCreatePageClient({ categories }: Props) {
       }
       const categ = categories.find((ctg) => ctg.id === selectedCategoryId);
       toast.success(`Successfully added budget for ${categ?.name}`);
-      router.replace(`/budgets?month=${selectedMonth}`);
+      router.replace(`/budgets?month=${selectedMonth}&currency=${currency}`);
     } catch (e) {
       console.error("Failed to add budgets", e);
       toast.error("Failed to add budgets");
@@ -110,18 +126,38 @@ function BudgetCreatePageClient({ categories }: Props) {
                       Monthly Limit
                     </label>
                     <div className="relative group">
-                      <span className="absolute left-6 top-1/2 -translate-y-1/2 text-primary font-headline-md">
-                        $
+                      <span className="absolute left-6 top-1/2 -translate-y-1/2 text-primary text-sm font-bold">
+                        {currency}
                       </span>
                       <input
-                        className="w-full bg-surface-container-lowest border-none focus:ring-2 focus:ring-primary/20 rounded-2xl py-6 pl-12 pr-6 font-headline-md text-headline-md text-on-surface transition-all"
+                        className="w-full bg-surface-container-lowest border-none focus:ring-2 focus:ring-primary/20 rounded-2xl py-6 pl-20 pr-6 font-headline-md text-headline-md text-on-surface transition-all"
                         type="number"
+                        min={currency === "JPY" ? "1" : "0.01"}
+                        step={currency === "JPY" ? "1" : "0.01"}
                         onChange={(e) => setAmount(e.target.value)}
                         value={amount}
                       />
                     </div>
+                    <label className="font-label-bold text-label-bold text-primary uppercase tracking-widest mt-6 mb-2 block">
+                      Currency
+                    </label>
+                    <select
+                      aria-label="Budget currency"
+                      className="w-full bg-surface-container-lowest border-none focus:ring-2 focus:ring-primary/20 rounded-2xl py-4 px-6 text-on-surface cursor-pointer"
+                      onChange={(e) =>
+                        setCurrency(e.target.value as ReportingCurrency)
+                      }
+                      value={currency}
+                    >
+                      {REPORTING_CURRENCIES.map((code) => (
+                        <option key={code} value={code}>
+                          {code}
+                        </option>
+                      ))}
+                    </select>
                     <p className="text-label-sm text-slate-muted mt-2 px-2">
-                      {/* TODO: Estimated yearly: $60,000.00 */}
+                      Compared only with {currency} transactions; no
+                      currency conversion.
                     </p>
                   </div>
                   <div>
@@ -131,21 +167,15 @@ function BudgetCreatePageClient({ categories }: Props) {
                     <div className="relative">
                       <select
                         className="w-full bg-surface-container-lowest border-none focus:ring-2 focus:ring-primary/20 rounded-2xl py-6 px-6 font-body-lg text-body-lg text-on-surface appearance-none cursor-pointer"
-                        onChange={(e) => setMonth(Number(e.target.value))}
+                        aria-label="Budget month"
+                        onChange={(e) => setMonth(e.target.value)}
                         value={month}
                       >
-                        <option value={1}>Jan</option>
-                        <option value={2}>Feb</option>
-                        <option value={3}>Mar</option>
-                        <option value={4}>Apr</option>
-                        <option value={5}>May</option>
-                        <option value={6}>Jun</option>
-                        <option value={7}>Jul</option>
-                        <option value={8}>Aug</option>
-                        <option value={9}>Sep</option>
-                        <option value={10}>Oct</option>
-                        <option value={11}>Nov</option>
-                        <option value={12}>Dec</option>
+                        {monthOptions.map((option) => (
+                          <option key={option.value} value={option.value}>
+                            {option.label}
+                          </option>
+                        ))}
                       </select>
                     </div>
                   </div>

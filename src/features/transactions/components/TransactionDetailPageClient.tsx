@@ -1,19 +1,31 @@
 "use client";
 
-import { formatAmount } from "@/lib/formatValue";
 import { CreditCard, MoveLeft, Pencil } from "lucide-react";
-import Link from "next/link";
+import ReportingCurrencyLink from "@/features/reporting/components/ReportingCurrencyLink";
 import EditCategoryComponent from "./EditCategoryComponent";
+import TransactionAmount from "./TransactionAmount";
+import TransactionKindBadge from "./TransactionKindBadge";
+import TransactionKindCard from "./TransactionKindCard";
 import { CategoryType, TransactionDetail } from "../types";
 import { useState } from "react";
 import { updateTransactionCategory } from "../server-actions";
+import { isReportingCurrency } from "@/lib/money/currency";
+import { formatInstantInZone } from "@/lib/reportingCalendar";
 import { toast } from "sonner";
+
+const CURRENCY_SOURCE_LABEL = {
+  provider_iso: "reported by the bank",
+  provider_unofficial: "unofficial code reported by the bank",
+  account_inferred: "inferred from the account currency",
+  unknown: "unknown",
+} as const;
 
 type Props = { transaction: TransactionDetail; categories: CategoryType[] };
 
 function TransactionDetailPageClient({ transaction, categories }: Props) {
   const [isEditModalOpen, setIsEditModalOpen] = useState<boolean>(false);
   const [isUpdating, setIsUpdating] = useState<boolean>(false);
+  const postedAt = formatInstantInZone(transaction.postedDatetime);
 
   async function handleChangeCategory(categId: string | null) {
     try {
@@ -37,13 +49,13 @@ function TransactionDetailPageClient({ transaction, categories }: Props) {
     <main className="lg:ml-64 mt-15 md:mt-5 sm:p-12 p-3 min-h-screen">
       <div className="max-w-5xl mx-auto">
         <header className="flex flex-col items-start gap-6 sm:flex-row sm:justify-between sm:items-center mb-16">
-          <Link
+          <ReportingCurrencyLink
             href="/transactions"
             className="flex items-center space-x-6 gap-2 text-primary hover:scale-105 transition-transform"
           >
             <MoveLeft className="flex items-center text-primary hover:text-primary-container transition-colors font-medium" />
             GO BACK
-          </Link>
+          </ReportingCurrencyLink>
           <h2 className=" text-2xl sm:text-3xl font-display font-bold text-on-surface tracking-tight">
             Transaction Detail
           </h2>
@@ -60,16 +72,28 @@ function TransactionDetailPageClient({ transaction, categories }: Props) {
               <span className="w-2 h-2 rounded-full bg-primary-container mr-2 animate-pulse"></span>
               {transaction.pending ? "pending" : "completed"}
             </div>
+            <div className="mt-3">
+              <TransactionKindBadge semantics={transaction} />
+            </div>
           </div>
           <div className="z-10 mt-8 md:mt-0 text-left sm:text-right">
             <p className="text-on-surface-variant text-sm font-medium uppercase tracking-widest mb-3">
               Amount
             </p>
-            <div
-              className={`text-5xl font-display font-bold ${transaction.category?.kind === "expense" ? "text-tertiary" : "text-primary"} tracking-tight`}
-            >
-              {formatAmount(transaction.amount)}
+            {/* Direction and colour come from the amount sign (FC1-B06). */}
+            <div className="text-5xl font-display font-bold tracking-tight">
+              <TransactionAmount
+                amount={transaction.amount}
+                currency={transaction.currency}
+                unofficial={transaction.currencySource === "provider_unofficial"}
+              />
             </div>
+            <p className="mt-2 text-xs text-on-surface-variant">
+              Currency: {transaction.currency ?? "unknown"} (
+              {CURRENCY_SOURCE_LABEL[transaction.currencySource]})
+              {transaction.currency && (!isReportingCurrency(transaction.currency) || transaction.currencySource === "provider_unofficial")
+                && " · Stored to two decimal places. Additional provider precision is unavailable."}
+            </p>
           </div>
         </section>
         <section className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-6 mb-12">
@@ -88,9 +112,16 @@ function TransactionDetailPageClient({ transaction, categories }: Props) {
             <p className="text-lg font-medium text-on-surface">
               {transaction.postedDate}
             </p>
-            {transaction.postedDatetime && (
+            <p className="text-xs text-on-surface-variant mt-1">
+              Posted date (used for monthly reports)
+              {transaction.authorizedDate &&
+                transaction.authorizedDate !== transaction.postedDate &&
+                ` · authorized ${transaction.authorizedDate}`}
+            </p>
+            {postedAt && (
               <p className="text-sm text-on-surface-variant mt-1">
-                {transaction.postedDatetime.split("T")[1].slice(0, 5)}
+                {postedAt.date} {postedAt.time} {postedAt.zoneAbbreviation} (
+                {postedAt.timeZone})
               </p>
             )}
           </div>
@@ -119,6 +150,7 @@ function TransactionDetailPageClient({ transaction, categories }: Props) {
               />
             )}
           </div>
+          <TransactionKindCard transaction={transaction} />
           <div className="bg-surface-container-lowest p-8 rounded-2xl flex flex-col justify-center">
             <p className="text-on-surface-variant text-xs font-medium uppercase tracking-widest mb-2">
               Funding Source

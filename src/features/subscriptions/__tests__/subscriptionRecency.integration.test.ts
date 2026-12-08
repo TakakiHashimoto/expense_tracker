@@ -50,16 +50,20 @@ describe("subscription recency integration (mocked database)", () => {
     });
   });
 
-  it("resolves one UTC date before fetching, even when the request crosses midnight", async () => {
-    vi.stubEnv("TZ", "America/Vancouver");
+  // The recency "as of" date is the America/Vancouver reporting day (the same
+  // calendar the dashboard, transactions and budgets use), resolved once.
+  it("resolves one reporting date before fetching, even when the request crosses reporting midnight", async () => {
+    vi.stubEnv("TZ", "UTC");
     vi.useFakeTimers();
-    vi.setSystemTime(new Date("2026-11-20T23:59:59Z"));
+    // 2026-11-20 23:59:59 in Vancouver (PST, UTC-8).
+    vi.setSystemTime(new Date("2026-11-21T07:59:59Z"));
     vi.mocked(getSubscriptionTransactions).mockImplementationOnce(async () => {
-      vi.setSystemTime(new Date("2026-11-21T00:00:01Z"));
+      // 2026-11-21 00:00:01 in Vancouver.
+      vi.setSystemTime(new Date("2026-11-21T08:00:01Z"));
       return netflixTransactions.flatMap((tx) => ["Netflix", "Spotify"].map((merchant) => ({
         id: `${merchant}-${tx.id}`, account_id: tx.accountId, merchant,
         amount: -15.99, posted_date: tx.date, pending: false, is_removed: false,
-        account: { currency: "USD" },
+        currency: "USD",
       })));
     });
 
@@ -72,16 +76,25 @@ describe("subscription recency integration (mocked database)", () => {
     ]);
   });
 
-  it("uses the UTC day rather than the server's local day", async () => {
-    vi.stubEnv("TZ", "America/Vancouver");
+  it.each([
+    // [server TZ, instant, expected status]
+    // UTC and Tokyo are already on 11-21; Vancouver is still 11-20.
+    ["Asia/Tokyo", "2026-11-21T07:00:00Z", "grace_period"],
+    ["UTC", "2026-11-21T07:00:00Z", "grace_period"],
+    ["America/Vancouver", "2026-11-21T07:00:00Z", "grace_period"],
+    // Once Vancouver reaches 11-21 every server agrees.
+    ["Asia/Tokyo", "2026-11-21T08:00:01Z", "payment_not_observed"],
+    ["UTC", "2026-11-21T08:00:01Z", "payment_not_observed"],
+  ])("uses the reporting day regardless of server TZ=%s at %s", async (tz, instant, status) => {
+    vi.stubEnv("TZ", tz);
     vi.useFakeTimers();
-    vi.setSystemTime(new Date("2026-11-21T00:00:01Z"));
+    vi.setSystemTime(new Date(instant));
     vi.mocked(getSubscriptionTransactions).mockResolvedValueOnce(netflixTransactions.map((tx) => ({
       id: tx.id, account_id: tx.accountId, merchant: tx.merchantName,
       amount: -15.99, posted_date: tx.date, pending: false, is_removed: false,
-      account: { currency: "USD" },
+      currency: "USD",
     })));
     const result = await getDetectedSubscriptions("2026-05-01");
-    expect(result[0].recency?.status).toBe("payment_not_observed");
+    expect(result[0].recency?.status).toBe(status);
   });
 });
